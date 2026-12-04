@@ -17,6 +17,7 @@ from app.database import SessionLocal
 from app.leaderboard import get_leaderboard
 from app.models import DailyLog, ProblemCache, SolvedProblem, User
 from app.poller import poll_user, seed_history
+from app.streak_backfill import backfill_streak
 from app.timeutils import today_ist
 
 logger = logging.getLogger(__name__)
@@ -37,6 +38,7 @@ def _handle_start_sync(chat_id: int) -> str:
                 "Commands:\n"
                 "/register <handle> — link or change your Codeforces handle\n"
                 "/streak — check today's progress and streak\n"
+                "/syncstreak — recalculate streak from your solved history\n"
                 "/recommend [tag] — get a recommended unsolved problem\n"
                 "/contests — upcoming Div. 3 & Div. 4 contests\n"
                 "/leaderboard — view the streak leaderboard\n"
@@ -50,6 +52,7 @@ def _handle_start_sync(chat_id: int) -> str:
         "Commands:\n"
         "/register <handle> — link your Codeforces handle\n"
         "/streak — check today's progress and streak\n"
+        "/syncstreak — recalculate streak from your solved history\n"
         "/recommend [tag] — get a recommended unsolved problem\n"
         "/contests — upcoming Div. 3 & Div. 4 contests\n"
         "/leaderboard — view the streak leaderboard\n"
@@ -116,7 +119,11 @@ def _handle_register_sync(chat_id: int, handle: str) -> str:
             )
             or 0
         )
-        return f"✅ Registered as {handle}! Loaded {loaded_count} solved problems."
+        backfill = backfill_streak(db, user)
+        return (
+            f"✅ Registered as {handle}! Loaded {loaded_count} solved problems. "
+            f"Your streak so far: {backfill['current_streak']} days 🔥"
+        )
 
 
 def _handle_streak_sync(chat_id: int) -> str:
@@ -340,6 +347,26 @@ def _handle_leaderboard_sync(chat_id: int) -> str:
         return _format_leaderboard(data)
 
 
+def _handle_syncstreak_sync(chat_id: int) -> str:
+    """Poll today live, then backfill streak from solved_problems history."""
+    with SessionLocal() as db:
+        user = db.get(User, chat_id)
+        if user is None or not user.cf_handle:
+            return "ℹ️ You aren't registered yet. Use /register <handle> first."
+
+        poll_result = poll_user(db, user)
+        db.refresh(user)
+        backfill = backfill_streak(db, user)
+
+        reply = (
+            f"🔄 Streak recalculated: current {backfill['current_streak']} days, "
+            f"longest {backfill['longest_streak']} days."
+        )
+        if poll_result in ("skipped", "error"):
+            reply += "\n⚠️ Codeforces could not be checked for today."
+        return reply
+
+
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if update.effective_chat is None or update.effective_message is None:
         return
@@ -424,6 +451,17 @@ async def leaderboard_command(update: Update, context: ContextTypes.DEFAULT_TYPE
         await update.effective_message.reply_text("⚠️ Something went wrong, try again.")
 
 
+async def syncstreak_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if update.effective_chat is None or update.effective_message is None:
+        return
+    try:
+        reply = await asyncio.to_thread(_handle_syncstreak_sync, update.effective_chat.id)
+        await update.effective_message.reply_text(reply)
+    except Exception:
+        logger.exception("Unhandled error in /syncstreak for chat_id=%s", update.effective_chat.id)
+        await update.effective_message.reply_text("⚠️ Something went wrong, try again.")
+
+
 def build_application(force_ipv4: bool = False) -> Application:
     """Create and configure the python-telegram-bot Application with command handlers."""
     builder = Application.builder().token(settings.telegram_bot_token)
@@ -457,6 +495,7 @@ def build_application(force_ipv4: bool = False) -> Application:
     application.add_handler(CommandHandler("start", start_command))
     application.add_handler(CommandHandler("register", register_command))
     application.add_handler(CommandHandler("streak", streak_command))
+    application.add_handler(CommandHandler("syncstreak", syncstreak_command))
     application.add_handler(CommandHandler("settings", settings_command))
     application.add_handler(CommandHandler("recommend", recommend_command))
     application.add_handler(CommandHandler("contests", contests_command))
