@@ -1,0 +1,187 @@
+"""Thread-safe, rate-limited Codeforces public API client and solve filter."""
+
+from datetime import datetime
+import logging
+import threading
+import time
+from typing import Any, Literal
+
+import requests
+
+from app.timeutils import IST, ist_day_window, today_ist
+
+logger = logging.getLogger(__name__)
+
+CF_API_BASE = "https://codeforces.com/api/"
+CF_HEADERS = {"User-Agent": "GrindSolve/1.0"}
+CF_TIMEOUT_SECONDS = 10
+CF_MIN_INTERVAL_SECONDS = 2.1
+
+_rate_lock = threading.Lock()
+_last_request_ts: float | None = None
+
+
+def _cf_get(path: str, params: dict[str, Any] | None = None) -> tuple[bool, Any]:
+    """Perform a rate-limited GET against Codeforces API, returning (ok, data_or_error)."""
+    global _last_request_ts
+
+    url = f"{CF_API_BASE}{path.lstrip('/')}"
+
+    # Serialize requests and enforce >= 2.1s between any two Codeforces API calls.
+    with _rate_lock:
+        if _last_request_ts is not None:
+            elapsed = time.monotonic() - _last_request_ts
+            if elapsed < CF_MIN_INTERVAL_SECONDS:
+                time.sleep(CF_MIN_INTERVAL_SECONDS - elapsed)
+
+        try:
+            resp = requests.get(
+                url,
+                params=params,
+                headers=CF_HEADERS,
+                timeout=CF_TIMEOUT_SECONDS,
+            )
+        except requests.Timeout as exc:
+            logger.warning("Codeforces timeout on %s: %s", path, exc)
+            return False, f"Timeout: {exc}"
+        except requests.RequestException as exc:
+            logger.warning("Codeforces network error on %s: %s", path, exc)
+            return False, f"Network error: {exc}"
+        except Exception as exc:
+            logger.warning("Codeforces unexpected request error on %s: %s", path, exc)
+            return False, f"Unexpected error: {exc}"
+        finally:
+            _last_request_ts = time.monotonic()
+
+    if resp.status_code >= 500:
+        logger.warning("Codeforces HTTP %s on %s", resp.status_code, path)
+        return False, f"HTTP {resp.status_code}"
+
+    try:
+        payload = resp.json()
+    except ValueError as exc:
+        logger.warning("Codeforces invalid JSON (HTTP %s) on %s: %s", resp.status_code, path, exc)
+        return False, f"Invalid JSON (HTTP {resp.status_code})"
+
+    if not isinstance(payload, dict):
+        logger.warning("Codeforces unexpected payload type on %s", path)
+        return False, "Unexpected payload format"
+
+    status = payload.get("status")
+    comment = str(payload.get("comment") or "")
+
+    if "limit exceeded" in comment.lower():
+        logger.warning("Codeforces rate limit exceeded on %s: %s", path, comment)
+        return False, comment
+
+    if status != "OK":
+        logger.warning(
+            "Codeforces API status=%s on %s: %s",
+            status,
+            path,
+            comment or f"HTTP {resp.status_code}",
+        )
+        return False, comment or f"Status {status} (HTTP {resp.status_code})"
+
+    if resp.status_code >= 400:
+        logger.warning("Codeforces HTTP %s on %s", resp.status_code, path)
+        return False, f"HTTP {resp.status_code}"
+
+    return True, payload.get("result")
+
+
+def verify_handle(handle: str) -> Literal["valid", "not_found", "error"]:
+    """Check whether a Codeforces handle exists via user.info."""
+    cleaned = handle.strip()
+    if not cleaned:
+        return "not_found"
+
+    ok, data = _cf_get("user.info", {"handles": cleaned})
+    if ok:
+        if isinstance(data, list) and len(data) > 0:
+            return "valid"
+        return "not_found"
+
+    if "not found" in str(data).lower():
+        return "not_found"
+    return "error"
+
+
+def fetch_recent_submissions(handle: str, count: int = 100) -> list[dict[str, Any]] | None:
+    """Fetch up to `count` recent submissions for a handle, or None on API failure."""
+    ok, data = _cf_get("user.status", {"handle": handle.strip(), "from": 1, "count": count})
+    if not ok or not isinstance(data, list):
+        return None
+    return data
+
+
+def fetch_all_submissions(handle: str) -> list[dict[str, Any]] | None:
+    """Fetch full submission history for a handle (no count limit), or None on failure."""
+    ok, data = _cf_get("user.status", {"handle": handle.strip()})
+    if not ok or not isinstance(data, list):
+        return None
+    return data
+
+
+def problem_key(problem: dict[str, Any]) -> str:
+    """Return '{contestId}{index}' or '{name}:{rating}' when contestId is missing."""
+    contest_id = problem.get("contestId")
+    if contest_id is not None:
+        return f"{contest_id}{problem.get('index', '')}"
+    return f"{problem.get('name', '')}:{problem.get('rating')}"
+
+
+def todays_new_solves(
+    submissions: list[dict[str, Any]],
+    already_solved_keys: set[str],
+    min_rating: int | None,
+) -> list[dict[str, Any]]:
+    """Return distinct qualifying problems solved today in IST not in already_solved_keys."""
+    if not submissions:
+        return []
+
+    start_ts, end_ts = ist_day_window(today_ist())
+    enforce_min_rating = min_rating is not None and min_rating > 0
+    solved_today: dict[str, dict[str, Any]] = {}
+
+    for sub in submissions:
+        if sub.get("verdict") != "OK":
+            continue
+
+        created_ts = sub.get("creationTimeSeconds")
+        if not isinstance(created_ts, (int, float)) or isinstance(created_ts, bool):
+            continue
+        if not (start_ts <= created_ts < end_ts):
+            continue
+
+        problem = sub.get("problem")
+        if not isinstance(problem, dict):
+            continue
+
+        key = problem_key(problem)
+        if key in already_solved_keys:
+            continue
+
+        rating = problem.get("rating")
+        if enforce_min_rating:
+            if not isinstance(rating, int) or isinstance(rating, bool) or rating < min_rating:
+                continue
+
+        solved_at = datetime.fromtimestamp(created_ts, tz=IST)
+        existing = solved_today.get(key)
+        if existing is not None:
+            # Keep the earliest qualifying submission timestamp for today.
+            if solved_at < existing["solved_at"]:
+                existing["solved_at"] = solved_at
+            continue
+
+        tags = [str(tag) for tag in (problem.get("tags") or [])]
+        solved_today[key] = {
+            "key": key,
+            "name": str(problem.get("name", "")),
+            "rating": rating if isinstance(rating, int) and not isinstance(rating, bool) else None,
+            "tags": tags,
+            "solved_at": solved_at,
+        }
+
+    return sorted(solved_today.values(), key=lambda item: item["solved_at"])
