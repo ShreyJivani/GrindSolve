@@ -14,6 +14,7 @@ from app.codeforces import fetch_upcoming_contests, verify_handle
 from app.config import settings
 from app.contests import format_duration
 from app.database import SessionLocal
+from app.leaderboard import get_leaderboard
 from app.models import DailyLog, ProblemCache, SolvedProblem, User
 from app.poller import poll_user, seed_history
 from app.timeutils import today_ist
@@ -38,6 +39,7 @@ def _handle_start_sync(chat_id: int) -> str:
                 "/streak — check today's progress and streak\n"
                 "/recommend [tag] — get a recommended unsolved problem\n"
                 "/contests — upcoming Div. 3 & Div. 4 contests\n"
+                "/leaderboard — view the streak leaderboard\n"
                 "/settings — view or update your rules"
             )
 
@@ -50,6 +52,7 @@ def _handle_start_sync(chat_id: int) -> str:
         "/streak — check today's progress and streak\n"
         "/recommend [tag] — get a recommended unsolved problem\n"
         "/contests — upcoming Div. 3 & Div. 4 contests\n"
+        "/leaderboard — view the streak leaderboard\n"
         "/settings — view or update your rules"
     )
 
@@ -299,6 +302,44 @@ def _handle_contests_sync() -> str:
     return "\n".join(lines)
 
 
+def _format_leaderboard(data: dict) -> str:
+    """Format leaderboard rows as plain text (safe for handles with underscores)."""
+    medals = {1: "🥇 ", 2: "🥈 ", 3: "🥉 "}
+    lines = ["🏆 Streak Leaderboard"]
+
+    for row in data["top"]:
+        prefix = medals.get(row["rank"], "")
+        done_icon = "✅" if row["done_today"] else "⏳"
+        lines.append(
+            f"{prefix}{row['rank']}. {row['cf_handle']} - {row['current_streak']} day streak {done_icon}"
+        )
+
+    if data["total"] == 1:
+        lines.append("")
+        lines.append("You're the only one on the board so far — share the bot with friends!")
+    elif data["me"] is not None and data["me"]["rank"] > 10:
+        me = data["me"]
+        lines.append("")
+        lines.append(
+            f"You: #{me['rank']} of {data['total']} - {me['current_streak']} day streak"
+        )
+
+    return "\n".join(lines)
+
+
+def _handle_leaderboard_sync(chat_id: int) -> str:
+    """Load the database leaderboard for a registered user."""
+    with SessionLocal() as db:
+        user = db.get(User, chat_id)
+        if user is None or not user.cf_handle:
+            return "ℹ️ You aren't registered yet. Use /register <handle> first."
+
+        data = get_leaderboard(db, chat_id)
+        if data["total"] == 0:
+            return "🏆 Streak Leaderboard\nNo active users on the board yet."
+        return _format_leaderboard(data)
+
+
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if update.effective_chat is None or update.effective_message is None:
         return
@@ -372,6 +413,17 @@ async def contests_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         await update.effective_message.reply_text("⚠️ Something went wrong, try again.")
 
 
+async def leaderboard_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if update.effective_chat is None or update.effective_message is None:
+        return
+    try:
+        reply = await asyncio.to_thread(_handle_leaderboard_sync, update.effective_chat.id)
+        await update.effective_message.reply_text(reply)
+    except Exception:
+        logger.exception("Unhandled error in /leaderboard for chat_id=%s", update.effective_chat.id)
+        await update.effective_message.reply_text("⚠️ Something went wrong, try again.")
+
+
 def build_application(force_ipv4: bool = False) -> Application:
     """Create and configure the python-telegram-bot Application with command handlers."""
     builder = Application.builder().token(settings.telegram_bot_token)
@@ -408,4 +460,5 @@ def build_application(force_ipv4: bool = False) -> Application:
     application.add_handler(CommandHandler("settings", settings_command))
     application.add_handler(CommandHandler("recommend", recommend_command))
     application.add_handler(CommandHandler("contests", contests_command))
+    application.add_handler(CommandHandler("leaderboard", leaderboard_command))
     return application
