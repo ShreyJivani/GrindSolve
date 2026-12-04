@@ -157,6 +157,8 @@ def poll_user(db: Session, user: User) -> str:
             submissions,
             already_solved_keys=already_solved_keys,
             min_rating=user.min_rating,
+            count_repeats=user.count_repeats,
+            count_attempts=user.count_attempts,
         )
 
         existing_keys = set(
@@ -167,8 +169,11 @@ def poll_user(db: Session, user: User) -> str:
             )
         )
 
+        # Only record genuinely new accepted ("OK") problems so solved_problems stays truthful.
         new_solves_rows: list[dict[str, Any]] = []
         for item in qualifying_today:
+            if item.get("verdict") != "OK":
+                continue
             key = item["key"][:255]
             if key in existing_keys:
                 continue

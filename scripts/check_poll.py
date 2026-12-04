@@ -32,6 +32,16 @@ def parse_args() -> argparse.Namespace:
         help="Optional minimum problem rating (defaults to 800 on user creation)",
     )
     parser.add_argument(
+        "--repeats",
+        action="store_true",
+        help="Enable count_repeats on the test user before polling",
+    )
+    parser.add_argument(
+        "--attempts",
+        action="store_true",
+        help="Enable count_attempts on the test user before polling",
+    )
+    parser.add_argument(
         "--skip-seed",
         action="store_true",
         help="Skip running seed_history before polling",
@@ -56,7 +66,10 @@ def print_poll_state(db, user: User, label: str, result: str) -> None:
         log_info = f"status={log.status}, solved_count={log.problems_solved_count}"
     else:
         log_info = "no daily_log row"
-    print(f"[{label}] poll_user -> {result} | daily_log: {log_info} | current_streak={user.current_streak}")
+    print(
+        f"[{label}] poll_user -> {result} | daily_log: {log_info} | "
+        f"current_streak={user.current_streak} (repeats={user.count_repeats}, attempts={user.count_attempts})"
+    )
 
 
 def main() -> int:
@@ -72,11 +85,15 @@ def main() -> int:
                     cf_handle=args.cf_handle,
                     min_rating=args.min_rating if args.min_rating is not None else 800,
                     is_active=True,
+                    count_repeats=args.repeats,
+                    count_attempts=args.attempts,
                 )
                 db.add(user)
             else:
                 user.cf_handle = args.cf_handle
                 user.is_active = True
+                user.count_repeats = args.repeats
+                user.count_attempts = args.attempts
                 if args.min_rating is not None:
                     user.min_rating = args.min_rating
             db.commit()

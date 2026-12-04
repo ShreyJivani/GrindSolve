@@ -135,8 +135,10 @@ def todays_new_solves(
     submissions: list[dict[str, Any]],
     already_solved_keys: set[str],
     min_rating: int | None,
+    count_repeats: bool = False,
+    count_attempts: bool = False,
 ) -> list[dict[str, Any]]:
-    """Return distinct qualifying problems solved today in IST not in already_solved_keys."""
+    """Return distinct qualifying problems today in IST according to user streak rules."""
     if not submissions:
         return []
 
@@ -145,7 +147,8 @@ def todays_new_solves(
     solved_today: dict[str, dict[str, Any]] = {}
 
     for sub in submissions:
-        if sub.get("verdict") != "OK":
+        verdict = str(sub.get("verdict") or "UNKNOWN")
+        if not count_attempts and verdict != "OK":
             continue
 
         created_ts = sub.get("creationTimeSeconds")
@@ -159,7 +162,7 @@ def todays_new_solves(
             continue
 
         key = problem_key(problem)
-        if key in already_solved_keys:
+        if not count_repeats and key in already_solved_keys:
             continue
 
         rating = problem.get("rating")
@@ -170,9 +173,13 @@ def todays_new_solves(
         solved_at = datetime.fromtimestamp(created_ts, tz=IST)
         existing = solved_today.get(key)
         if existing is not None:
-            # Keep the earliest qualifying submission timestamp for today.
+            # Keep the earliest qualifying timestamp, and prefer "OK" if any solve was accepted.
             if solved_at < existing["solved_at"]:
                 existing["solved_at"] = solved_at
+                if existing["verdict"] != "OK":
+                    existing["verdict"] = verdict
+            if verdict == "OK":
+                existing["verdict"] = "OK"
             continue
 
         tags = [str(tag) for tag in (problem.get("tags") or [])]
@@ -182,6 +189,7 @@ def todays_new_solves(
             "rating": rating if isinstance(rating, int) and not isinstance(rating, bool) else None,
             "tags": tags,
             "solved_at": solved_at,
+            "verdict": verdict,
         }
 
     return sorted(solved_today.values(), key=lambda item: item["solved_at"])
