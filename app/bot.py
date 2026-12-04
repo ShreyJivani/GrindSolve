@@ -1,0 +1,326 @@
+"""Telegram bot command handlers and Application builder."""
+
+import asyncio
+import logging
+
+import httpx
+from sqlalchemy import delete, func, select
+from telegram import Update
+from telegram.ext import Application, CommandHandler, ContextTypes
+from telegram.request import HTTPXRequest
+
+from app.codeforces import verify_handle
+from app.config import settings
+from app.database import SessionLocal
+from app.models import DailyLog, SolvedProblem, User
+from app.poller import poll_user, seed_history
+from app.timeutils import today_ist
+
+logger = logging.getLogger(__name__)
+# Suppress httpx/httpcore INFO logs so Telegram bot token URLs are never printed.
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
+
+
+def _handle_start_sync(chat_id: int) -> str:
+    """Handle /start DB state and build the welcome reply."""
+    with SessionLocal() as db:
+        user = db.get(User, chat_id)
+        if user is not None:
+            user.is_active = True
+            db.commit()
+            return (
+                "👋 Welcome back! Your GrindSolve streak tracker is active again.\n\n"
+                "Commands:\n"
+                "/register <handle> — link or change your Codeforces handle\n"
+                "/streak — check today's progress and streak\n"
+                "/settings — view or update your rules"
+            )
+
+    return (
+        "👋 Welcome to GrindSolve!\n"
+        "I track your daily Codeforces solves (IST) to keep your streak alive.\n"
+        "Link your handle, set your daily goal, and check progress anytime.\n\n"
+        "Commands:\n"
+        "/register <handle> — link your Codeforces handle\n"
+        "/streak — check today's progress and streak\n"
+        "/settings — view or update your rules"
+    )
+
+
+def _handle_register_sync(chat_id: int, handle: str) -> str:
+    """Validate handle with Codeforces, register/update user, and seed solve history."""
+    with SessionLocal() as db:
+        existing_user = db.get(User, chat_id)
+        if (
+            existing_user is not None
+            and existing_user.cf_handle
+            and existing_user.cf_handle.lower() == handle.lower()
+        ):
+            return f"✅ You're already registered with handle {existing_user.cf_handle}."
+
+        other_owner = db.scalar(
+            select(User).where(
+                func.lower(User.cf_handle) == handle.lower(),
+                User.telegram_chat_id != chat_id,
+            )
+        )
+        if other_owner is not None:
+            return f"⚠️ Handle '{handle}' is already linked to another chat."
+
+    # Check Codeforces before touching the database.
+    status = verify_handle(handle)
+    if status == "not_found":
+        return f"❌ Codeforces handle '{handle}' does not exist."
+    if status == "error":
+        return "⚠️ Codeforces isn't responding right now. Please try again in a minute."
+
+    with SessionLocal() as db:
+        user = db.get(User, chat_id)
+        if user is None:
+            user = User(
+                telegram_chat_id=chat_id,
+                cf_handle=handle,
+                is_active=True,
+            )
+            db.add(user)
+        else:
+            if user.cf_handle != handle:
+                db.execute(
+                    delete(SolvedProblem).where(SolvedProblem.telegram_chat_id == chat_id)
+                )
+            user.cf_handle = handle
+            user.is_active = True
+
+        # Flush without committing so a seeding failure rolls back cleanly (no half-registered user).
+        db.flush()
+
+        if not seed_history(db, user):
+            db.rollback()
+            return "⚠️ Couldn't load your Codeforces history right now. Please try /register again in a minute."
+
+        loaded_count = (
+            db.scalar(
+                select(func.count())
+                .select_from(SolvedProblem)
+                .where(SolvedProblem.telegram_chat_id == chat_id)
+            )
+            or 0
+        )
+        return f"✅ Registered as {handle}! Loaded {loaded_count} solved problems."
+
+
+def _handle_streak_sync(chat_id: int) -> str:
+    """Poll Codeforces live for this user and return today's streak summary."""
+    with SessionLocal() as db:
+        user = db.get(User, chat_id)
+        if user is None or not user.cf_handle:
+            return "ℹ️ You aren't registered yet. Use /register <handle> first."
+
+        poll_result = poll_user(db, user)
+        db.refresh(user)
+
+        today_log = db.scalar(
+            select(DailyLog).where(
+                DailyLog.telegram_chat_id == chat_id,
+                DailyLog.log_date == today_ist(),
+            )
+        )
+        today_status = today_log.status if today_log is not None else "PENDING"
+        solved_today = today_log.problems_solved_count if today_log is not None else 0
+
+        reply = (
+            f"🔥 Current streak: {user.current_streak}\n"
+            f"🏆 Longest streak: {user.longest_streak}\n"
+            f"📅 Today ({today_status}): solved {solved_today} of {user.daily_target}"
+        )
+        if poll_result in ("skipped", "error"):
+            reply += "\n⚠️ Codeforces couldn't be checked right now; numbers may be slightly behind."
+        return reply
+
+
+def _format_settings(user: User) -> str:
+    """Render the current user settings and usage instructions."""
+    min_rating = "0 (no minimum)" if user.min_rating == 0 else str(user.min_rating)
+    buddy = str(user.buddy_chat_id) if user.buddy_chat_id is not None else "not set"
+    repeats = "on" if user.count_repeats else "off"
+    attempts = "on" if user.count_attempts else "off"
+
+    return (
+        f"⚙️ Settings for {user.cf_handle}:\n"
+        f"• Daily target: {user.daily_target}\n"
+        f"• Minimum rating: {min_rating}\n"
+        f"• Buddy chat ID: {buddy}\n"
+        f"• Count repeats: {repeats}\n"
+        f"• Count attempts: {attempts}\n\n"
+        "Update with:\n"
+        "/settings target <1-10>\n"
+        "/settings minrating <0 or 800-3500>\n"
+        "/settings buddy <chat_id | off>\n"
+        "/settings repeats <on | off>\n"
+        "/settings attempts <on | off>"
+    )
+
+
+def _handle_settings_sync(chat_id: int, args: list[str]) -> str:
+    """View or update per-user accountability settings."""
+    with SessionLocal() as db:
+        user = db.get(User, chat_id)
+        if user is None or not user.cf_handle:
+            return "ℹ️ You aren't registered yet. Use /register <handle> first."
+
+        if not args:
+            return _format_settings(user)
+
+        if len(args) != 2:
+            return (
+                "❌ Invalid command format.\n"
+                "Use /settings to see all options and usage."
+            )
+
+        subcmd = args[0].lower()
+        raw_val = args[1].strip()
+
+        if subcmd == "target":
+            try:
+                val = int(raw_val)
+            except ValueError:
+                return "❌ Target must be a whole number from 1 to 10."
+            if not (1 <= val <= 10):
+                return "❌ Target must be between 1 and 10."
+            user.daily_target = val
+            db.commit()
+            return f"✅ Daily target set to {val}."
+
+        if subcmd == "minrating":
+            try:
+                val = int(raw_val)
+            except ValueError:
+                return "❌ Minimum rating must be 0 or a number from 800 to 3500."
+            if val != 0 and not (800 <= val <= 3500):
+                return "❌ Minimum rating must be 0 (no minimum) or between 800 and 3500."
+            user.min_rating = val
+            db.commit()
+            if val == 0:
+                return "✅ Minimum rating disabled (0)."
+            return f"✅ Minimum rating set to {val}."
+
+        if subcmd == "buddy":
+            if raw_val.lower() == "off":
+                user.buddy_chat_id = None
+                db.commit()
+                return "✅ Buddy notifications turned off."
+            try:
+                val = int(raw_val)
+            except ValueError:
+                return "❌ Buddy must be a numeric chat ID or 'off'."
+            if val == 0:
+                return "❌ Buddy chat ID cannot be 0."
+            user.buddy_chat_id = val
+            db.commit()
+            return f"✅ Buddy chat ID set to {val}."
+
+        if subcmd == "repeats":
+            choice = raw_val.lower()
+            if choice not in ("on", "off"):
+                return "❌ Use '/settings repeats on' or '/settings repeats off'."
+            user.count_repeats = choice == "on"
+            db.commit()
+            return f"✅ Count repeats set to {choice}."
+
+        if subcmd == "attempts":
+            choice = raw_val.lower()
+            if choice not in ("on", "off"):
+                return "❌ Use '/settings attempts on' or '/settings attempts off'."
+            user.count_attempts = choice == "on"
+            db.commit()
+            return f"✅ Count attempts set to {choice}."
+
+        return "❌ Unknown setting. Send /settings to see valid options."
+
+
+async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if update.effective_chat is None or update.effective_message is None:
+        return
+    try:
+        reply = await asyncio.to_thread(_handle_start_sync, update.effective_chat.id)
+        await update.effective_message.reply_text(reply)
+    except Exception:
+        logger.exception("Unhandled error in /start for chat_id=%s", update.effective_chat.id)
+        await update.effective_message.reply_text("⚠️ Something went wrong, try again.")
+
+
+async def register_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if update.effective_chat is None or update.effective_message is None:
+        return
+    try:
+        args = context.args or []
+        if len(args) != 1 or not args[0].strip():
+            await update.effective_message.reply_text("ℹ️ Usage: /register your_codeforces_handle")
+            return
+        handle = args[0].strip()
+        reply = await asyncio.to_thread(_handle_register_sync, update.effective_chat.id, handle)
+        await update.effective_message.reply_text(reply)
+    except Exception:
+        logger.exception("Unhandled error in /register for chat_id=%s", update.effective_chat.id)
+        await update.effective_message.reply_text("⚠️ Something went wrong, try again.")
+
+
+async def streak_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if update.effective_chat is None or update.effective_message is None:
+        return
+    try:
+        reply = await asyncio.to_thread(_handle_streak_sync, update.effective_chat.id)
+        await update.effective_message.reply_text(reply)
+    except Exception:
+        logger.exception("Unhandled error in /streak for chat_id=%s", update.effective_chat.id)
+        await update.effective_message.reply_text("⚠️ Something went wrong, try again.")
+
+
+async def settings_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if update.effective_chat is None or update.effective_message is None:
+        return
+    try:
+        args = context.args or []
+        reply = await asyncio.to_thread(_handle_settings_sync, update.effective_chat.id, args)
+        await update.effective_message.reply_text(reply)
+    except Exception:
+        logger.exception("Unhandled error in /settings for chat_id=%s", update.effective_chat.id)
+        await update.effective_message.reply_text("⚠️ Something went wrong, try again.")
+
+
+def build_application(force_ipv4: bool = False) -> Application:
+    """Create and configure the python-telegram-bot Application with command handlers."""
+    builder = Application.builder().token(settings.telegram_bot_token)
+
+    if force_ipv4:
+        # Bind local_address to 0.0.0.0 to force IPv4 when IPv6 is unreachable.
+        request = HTTPXRequest(
+            connect_timeout=30,
+            read_timeout=30,
+            write_timeout=30,
+            pool_timeout=30,
+            httpx_kwargs={"transport": httpx.AsyncHTTPTransport(local_address="0.0.0.0")},
+        )
+        get_updates_request = HTTPXRequest(
+            connect_timeout=30,
+            read_timeout=30,
+            write_timeout=30,
+            pool_timeout=30,
+            httpx_kwargs={"transport": httpx.AsyncHTTPTransport(local_address="0.0.0.0")},
+        )
+        builder = builder.request(request).get_updates_request(get_updates_request)
+    else:
+        builder = (
+            builder.connect_timeout(30)
+            .read_timeout(30)
+            .write_timeout(30)
+            .pool_timeout(30)
+        )
+
+    application = builder.build()
+    application.add_handler(CommandHandler("start", start_command))
+    application.add_handler(CommandHandler("register", register_command))
+    application.add_handler(CommandHandler("streak", streak_command))
+    application.add_handler(CommandHandler("settings", settings_command))
+    return application
