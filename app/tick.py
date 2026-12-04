@@ -9,6 +9,8 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.cache import cache_needs_sync, sync_problems_cache
+from app.codeforces import fetch_upcoming_contests
+from app.contests import run_contest_alerts
 
 from app.config import (
     FINAL_CALL_HOUR_IST,
@@ -273,6 +275,20 @@ def run_tick(
         logger.exception("Unexpected error during problems_cache sync in run_tick")
         cache_sync = "skipped"
 
+    # --- d) UPCOMING DIV. 3 / DIV. 4 CONTEST ALERTS (only when sending real messages) ---
+    contest_alerts: dict[str, Any] = {"checked": 0, "sent_to": 0, "skipped": "dry_run"}
+    if not dry_run_messages:
+        try:
+            upcoming = fetch_upcoming_contests()
+            if upcoming is None:
+                contest_alerts = {"checked": 0, "sent_to": 0, "skipped": "cf_error"}
+            else:
+                contest_alerts = run_contest_alerts(db, current_ist, contests=upcoming)
+        except Exception:
+            db.rollback()
+            logger.exception("Unexpected error during contest alerts in run_tick")
+            contest_alerts = {"checked": 0, "sent_to": 0, "skipped": "error"}
+
     return {
         "users_polled": len(polled_chat_ids),
         "completed_today": completed_today,
@@ -282,4 +298,5 @@ def run_tick(
         "buddy_alerts_due": buddy_alerts_due,
         "skipped_cf_errors": skipped_cf_errors,
         "cache_sync": cache_sync,
+        "contest_alerts": contest_alerts,
     }

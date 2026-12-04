@@ -175,6 +175,51 @@ def fetch_problemset() -> list[dict[str, Any]] | None:
     return merged
 
 
+def fetch_upcoming_contests() -> list[dict[str, Any]] | None:
+    """Fetch upcoming Div. 3 / Div. 4 Codeforces contests sorted by IST start time."""
+    ok, data = _cf_get("contest.list", {"gym": "false"})
+    if not ok or not isinstance(data, list):
+        return None
+
+    upcoming: list[dict[str, Any]] = []
+    for item in data:
+        if not isinstance(item, dict):
+            continue
+        if item.get("phase") != "BEFORE":
+            continue
+
+        name = str(item.get("name") or "")
+        name_lower = name.lower()
+        if "div. 3" not in name_lower and "div. 4" not in name_lower:
+            continue
+
+        contest_id = item.get("id")
+        start_ts = item.get("startTimeSeconds")
+        if not isinstance(contest_id, int) or isinstance(contest_id, bool):
+            continue
+        if not isinstance(start_ts, (int, float)) or isinstance(start_ts, bool):
+            continue
+
+        duration_sec = item.get("durationSeconds")
+        duration_minutes = (
+            int(duration_sec // 60)
+            if isinstance(duration_sec, (int, float)) and not isinstance(duration_sec, bool)
+            else 0
+        )
+
+        upcoming.append(
+            {
+                "id": contest_id,
+                "name": name,
+                "start": datetime.fromtimestamp(start_ts, tz=IST),
+                "duration_minutes": duration_minutes,
+            }
+        )
+
+    upcoming.sort(key=lambda c: c["start"])
+    return upcoming
+
+
 def problem_key(problem: dict[str, Any]) -> str:
     """Return '{contestId}{index}' or '{name}:{rating}' when contestId is missing."""
     contest_id = problem.get("contestId")

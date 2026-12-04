@@ -10,8 +10,9 @@ from telegram.ext import Application, CommandHandler, ContextTypes
 from telegram.request import HTTPXRequest
 
 from app.cache import known_tags, recommend_problem
-from app.codeforces import verify_handle
+from app.codeforces import fetch_upcoming_contests, verify_handle
 from app.config import settings
+from app.contests import format_duration
 from app.database import SessionLocal
 from app.models import DailyLog, ProblemCache, SolvedProblem, User
 from app.poller import poll_user, seed_history
@@ -36,6 +37,7 @@ def _handle_start_sync(chat_id: int) -> str:
                 "/register <handle> — link or change your Codeforces handle\n"
                 "/streak — check today's progress and streak\n"
                 "/recommend [tag] — get a recommended unsolved problem\n"
+                "/contests — upcoming Div. 3 & Div. 4 contests\n"
                 "/settings — view or update your rules"
             )
 
@@ -47,6 +49,7 @@ def _handle_start_sync(chat_id: int) -> str:
         "/register <handle> — link your Codeforces handle\n"
         "/streak — check today's progress and streak\n"
         "/recommend [tag] — get a recommended unsolved problem\n"
+        "/contests — upcoming Div. 3 & Div. 4 contests\n"
         "/settings — view or update your rules"
     )
 
@@ -279,6 +282,23 @@ def _handle_recommend_sync(chat_id: int, tag: str | None) -> str:
         )
 
 
+def _handle_contests_sync() -> str:
+    """Fetch upcoming Div. 3 / Div. 4 contests and format up to 5 entries."""
+    contests = fetch_upcoming_contests()
+    if contests is None:
+        return "⚠️ Codeforces couldn't be reached right now. Please try again in a minute."
+    if not contests:
+        return "📅 There are no upcoming Div. 3 or Div. 4 contests listed right now."
+
+    lines = ["🏆 Upcoming Div. 3 / Div. 4 contests:"]
+    for c in contests[:5]:
+        start_str = c["start"].strftime("%a, %d %b, %I:%M %p IST")
+        dur_str = format_duration(int(c.get("duration_minutes") or 0))
+        link = f"https://codeforces.com/contest/{c['id']}"
+        lines.append(f"\n• {c['name']}\n  🕒 {start_str} ({dur_str})\n  🔗 {link}")
+    return "\n".join(lines)
+
+
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if update.effective_chat is None or update.effective_message is None:
         return
@@ -341,6 +361,17 @@ async def recommend_command(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         await update.effective_message.reply_text("⚠️ Something went wrong, try again.")
 
 
+async def contests_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if update.effective_chat is None or update.effective_message is None:
+        return
+    try:
+        reply = await asyncio.to_thread(_handle_contests_sync)
+        await update.effective_message.reply_text(reply)
+    except Exception:
+        logger.exception("Unhandled error in /contests for chat_id=%s", update.effective_chat.id)
+        await update.effective_message.reply_text("⚠️ Something went wrong, try again.")
+
+
 def build_application(force_ipv4: bool = False) -> Application:
     """Create and configure the python-telegram-bot Application with command handlers."""
     builder = Application.builder().token(settings.telegram_bot_token)
@@ -376,4 +407,5 @@ def build_application(force_ipv4: bool = False) -> Application:
     application.add_handler(CommandHandler("streak", streak_command))
     application.add_handler(CommandHandler("settings", settings_command))
     application.add_handler(CommandHandler("recommend", recommend_command))
+    application.add_handler(CommandHandler("contests", contests_command))
     return application

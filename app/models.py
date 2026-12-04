@@ -149,3 +149,22 @@ class ProblemCache(Base):
         default=lambda: datetime.now(timezone.utc),
         server_default=func.now(),
     )
+
+
+class ContestAlert(Base):
+    """Tracks sent Div. 3 / Div. 4 contest alerts so each kind is sent at most once."""
+
+    __tablename__ = "contest_alerts"
+    __table_args__ = (
+        UniqueConstraint("contest_id", "kind", name="uq_contest_alerts_contest_kind"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    contest_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    kind: Mapped[str] = mapped_column(String(16), nullable=False)
+    sent_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=lambda: datetime.now(timezone.utc),
+        server_default=func.now(),
+    )
