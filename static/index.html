@@ -1,0 +1,134 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#0d1117">
+  <title>GrindSolve</title>
+  <link rel="manifest" href="/manifest.json">
+  <link rel="icon" type="image/png" href="/static/icons/icon-192.png">
+  <link rel="apple-touch-icon" href="/static/icons/icon-192.png">
+  <link rel="stylesheet" href="/static/style.css">
+  <script src="/static/app.js" defer></script>
+</head>
+<body>
+  <div class="container">
+    <header class="topbar">
+      <div class="brand-group">
+        <span class="brand-badge" aria-hidden="true">G</span>
+        <div>
+          <h1 class="brand-title">GrindSolve</h1>
+          <p id="active-handle-line" class="brand-subtitle hidden">
+            Handle: <strong id="active-handle-text"></strong>
+            <button id="change-handle-btn" type="button" class="link-btn">change handle</button>
+          </p>
+        </div>
+      </div>
+    </header>
+
+    <section id="handle-section" class="card handle-card hidden">
+      <form id="handle-form" class="handle-form">
+        <label for="handle-input" class="handle-label">Enter your Codeforces handle</label>
+        <div class="handle-controls">
+          <input
+            id="handle-input"
+            type="text"
+            name="handle"
+            maxlength="24"
+            autocomplete="username"
+            placeholder="e.g. tourist"
+            required
+          >
+          <button type="submit" class="primary-btn">View Stats</button>
+        </div>
+      </form>
+    </section>
+
+    <section id="status-section" class="card status-card hidden" aria-live="polite">
+      <p id="status-message" class="status-message"></p>
+      <p id="status-submessage" class="status-submessage hidden"></p>
+      <button id="retry-btn" type="button" class="primary-btn hidden">Retry</button>
+    </section>
+
+    <main id="dashboard" class="dashboard hidden">
+      <section class="summary-grid" aria-label="Summary">
+        <article class="card stat-card">
+          <span class="stat-label">Current Streak</span>
+          <span id="stat-current-streak" class="stat-value">0 🔥</span>
+        </article>
+        <article class="card stat-card">
+          <span class="stat-label">Longest Streak</span>
+          <span id="stat-longest-streak" class="stat-value">0</span>
+        </article>
+        <article class="card stat-card">
+          <div class="stat-head">
+            <span class="stat-label">Today's Progress</span>
+            <span id="stat-today-badge" class="status-pill">PENDING</span>
+          </div>
+          <span id="stat-today-progress" class="stat-value">0 of 1</span>
+          <div class="progress-track" aria-hidden="true">
+            <div id="stat-today-bar" class="progress-fill"></div>
+          </div>
+        </article>
+        <article class="card stat-card">
+          <span class="stat-label">Total Solved</span>
+          <span id="stat-total-solved" class="stat-value">0</span>
+        </article>
+      </section>
+
+      <section class="card section-card">
+        <div class="section-header">
+          <h2 class="section-title">Activity Calendar</h2>
+          <p id="calendar-readout" class="muted-note">Hover or tap a day to see solves</p>
+        </div>
+        <div class="calendar-scroll">
+          <div id="calendar-months" class="calendar-months"></div>
+          <div class="calendar-body">
+            <div class="calendar-weekdays" aria-hidden="true">
+              <span>Mon</span>
+              <span></span>
+              <span>Wed</span>
+              <span></span>
+              <span>Fri</span>
+              <span></span>
+              <span></span>
+            </div>
+            <div id="calendar-grid" class="calendar-grid" role="grid" aria-label="53-week solve activity"></div>
+          </div>
+        </div>
+        <div class="calendar-legend">
+          <span class="legend-label">Less</span>
+          <span class="day-cell level-0" aria-hidden="true"></span>
+          <span class="day-cell level-1" aria-hidden="true"></span>
+          <span class="day-cell level-2" aria-hidden="true"></span>
+          <span class="day-cell level-3" aria-hidden="true"></span>
+          <span class="day-cell level-4" aria-hidden="true"></span>
+          <span class="legend-label">More</span>
+          <span class="legend-sep">|</span>
+          <span class="day-cell level-1 day-completed" aria-hidden="true"></span>
+          <span class="legend-label">Goal met</span>
+        </div>
+      </section>
+
+      <div class="charts-row">
+        <section class="card section-card">
+          <h2 class="section-title">Top Tags</h2>
+          <div id="tags-chart" class="tags-chart"></div>
+        </section>
+
+        <section class="card section-card">
+          <h2 class="section-title">Rating Buckets</h2>
+          <div class="ratings-scroll">
+            <div id="ratings-chart" class="ratings-chart"></div>
+          </div>
+        </section>
+      </div>
+
+      <section class="card section-card">
+        <h2 class="section-title">Recent Solves</h2>
+        <ul id="recent-list" class="recent-list"></ul>
+      </section>
+    </main>
+  </div>
+</body>
+</html>

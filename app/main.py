@@ -5,15 +5,21 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 import hmac
 import logging
+from pathlib import Path
+import re
 import threading
+import time
 from typing import Any
 
 from fastapi import FastAPI, Header, HTTPException, Request
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
 from telegram import Update
 
 from app.bot import build_application
 from app.config import PUBLIC_URL, TICK_SECRET, WEBHOOK_SECRET, settings  # noqa: F401
 from app.database import SessionLocal, init_db
+from app.stats import get_stats
 from app.tick import run_tick
 
 logger = logging.getLogger(__name__)
@@ -21,6 +27,12 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
 logging.getLogger("httpcore").setLevel(logging.WARNING)
 
 _tick_lock = threading.Lock()
+_stats_cache_lock = threading.Lock()
+_stats_cache: dict[str, tuple[float, dict[str, Any]]] = {}
+_STATS_CACHE_TTL_SECONDS = 60.0
+_HANDLE_RE = re.compile(r"^[A-Za-z0-9_.-]{1,24}\Z")
+BASE_DIR = Path(__file__).resolve().parent.parent
+STATIC_DIR = BASE_DIR / "static"
 
 
 @asynccontextmanager
@@ -58,6 +70,29 @@ app = FastAPI(
     title="GrindSolve - Codeforces Streak & Accountability Bot",
     lifespan=lifespan,
 )
+app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+
+
+@app.get("/")
+def index() -> FileResponse:
+    """Serve the single-page PWA dashboard."""
+    return FileResponse(STATIC_DIR / "index.html", media_type="text/html")
+
+
+@app.get("/manifest.json")
+def manifest() -> FileResponse:
+    """Serve the PWA web app manifest."""
+    return FileResponse(STATIC_DIR / "manifest.json", media_type="application/manifest+json")
+
+
+@app.get("/sw.js")
+def service_worker() -> FileResponse:
+    """Serve the service worker from root scope so it can control the whole site."""
+    return FileResponse(
+        STATIC_DIR / "sw.js",
+        media_type="application/javascript",
+        headers={"Service-Worker-Allowed": "/"},
+    )
 
 
 @app.get("/health")
@@ -119,3 +154,37 @@ async def tick(
         return {"status": "ok", **summary}
     finally:
         _tick_lock.release()
+
+
+def _get_stats_sync(cf_handle: str) -> dict[str, Any] | None:
+    """Open a DB session inside the worker thread and fetch public user stats."""
+    with SessionLocal() as db:
+        return get_stats(db, cf_handle)
+
+
+@app.get("/api/stats/{cf_handle}")
+async def api_stats(cf_handle: str) -> JSONResponse:
+    """Return read-only user stats JSON with a 60-second in-memory cache."""
+    headers = {"Cache-Control": "no-store"}
+    if not _HANDLE_RE.fullmatch(cf_handle):
+        return JSONResponse(status_code=400, content={"error": "invalid handle"}, headers=headers)
+
+    cache_key = cf_handle.lower()
+    now = time.monotonic()
+    with _stats_cache_lock:
+        cached = _stats_cache.get(cache_key)
+        if cached is not None and now < cached[0]:
+            return JSONResponse(content=cached[1], headers=headers)
+
+    data = await asyncio.to_thread(_get_stats_sync, cf_handle)
+    if data is None:
+        return JSONResponse(status_code=404, content={"error": "not found"}, headers=headers)
+
+    with _stats_cache_lock:
+        if len(_stats_cache) > 500:
+            expired = [k for k, (exp, _) in _stats_cache.items() if exp <= now]
+            for k in expired:
+                del _stats_cache[k]
+        _stats_cache[cache_key] = (now + _STATS_CACHE_TTL_SECONDS, data)
+
+    return JSONResponse(content=data, headers=headers)
