@@ -1,6 +1,6 @@
 """Thread-safe, rate-limited Codeforces public API client and solve filter."""
 
-from datetime import datetime
+from datetime import date, datetime
 import logging
 import threading
 import time
@@ -137,12 +137,14 @@ def todays_new_solves(
     min_rating: int | None,
     count_repeats: bool = False,
     count_attempts: bool = False,
+    day: date | None = None,
 ) -> list[dict[str, Any]]:
-    """Return distinct qualifying problems today in IST according to user streak rules."""
+    """Return distinct qualifying problems for `day` (default today IST) per user streak rules."""
     if not submissions:
         return []
 
-    start_ts, end_ts = ist_day_window(today_ist())
+    target_day = day if day is not None else today_ist()
+    start_ts, end_ts = ist_day_window(target_day)
     enforce_min_rating = min_rating is not None and min_rating > 0
     solved_today: dict[str, dict[str, Any]] = {}
 

@@ -122,14 +122,14 @@ def seed_history(db: Session, user: User) -> bool:
         return False
 
 
-def poll_user(db: Session, user: User) -> str:
-    """Poll Codeforces for today's IST solves, update daily_log and streaks, and return status."""
+def poll_user(db: Session, user: User, day: date | None = None) -> str:
+    """Poll Codeforces for `day` (default today IST), update daily_log and streaks, and return status."""
     if not user.is_active or not user.cf_handle:
         return "inactive"
 
     try:
-        today = today_ist()
-        daily_log = get_or_create_daily_log(db, user, today)
+        target_day = day if day is not None else today_ist()
+        daily_log = get_or_create_daily_log(db, user, target_day)
 
         if daily_log.status == "COMPLETED":
             return "already_done"
@@ -140,15 +140,15 @@ def poll_user(db: Session, user: User) -> str:
             db.rollback()
             return "skipped"
 
-        start_ts, _ = ist_day_window(today)
-        today_start_dt = datetime.fromtimestamp(start_ts, tz=IST)
+        start_ts, _ = ist_day_window(target_day)
+        day_start_dt = datetime.fromtimestamp(start_ts, tz=IST)
 
-        # Problems solved before today's IST start must not count as today's solves.
+        # Problems solved before target_day's IST start must not count as that day's solves.
         already_solved_keys = set(
             db.scalars(
                 select(SolvedProblem.problem_key).where(
                     SolvedProblem.telegram_chat_id == user.telegram_chat_id,
-                    SolvedProblem.solved_at < today_start_dt,
+                    SolvedProblem.solved_at < day_start_dt,
                 )
             )
         )
@@ -159,6 +159,7 @@ def poll_user(db: Session, user: User) -> str:
             min_rating=user.min_rating,
             count_repeats=user.count_repeats,
             count_attempts=user.count_attempts,
+            day=target_day,
         )
 
         existing_keys = set(

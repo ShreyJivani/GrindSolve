@@ -9,6 +9,13 @@ from dotenv import load_dotenv
 load_dotenv()
 
 
+REMINDER_START_HOUR_IST = 18
+FINAL_CALL_HOUR_IST = 22
+REMINDER_INTERVAL_MINUTES = 60
+ROLLOVER_HOUR_IST = 0
+ROLLOVER_MINUTE_IST = 5
+
+
 @dataclass(frozen=True)
 class Settings:
     """Validated runtime configuration for the bot and API server."""
@@ -16,6 +23,7 @@ class Settings:
     telegram_bot_token: str
     database_url: str
     cron_secret: str
+    tick_secret: str
     webhook_base_url: str
 
 
@@ -43,8 +51,10 @@ def load_settings() -> Settings:
         telegram_bot_token=telegram_bot_token,
         database_url=database_url,
         cron_secret=cron_secret,
+        tick_secret=cron_secret,
         webhook_base_url=webhook_base_url,
     )
 
 
 settings = load_settings()
+TICK_SECRET = settings.tick_secret
