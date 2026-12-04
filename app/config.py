@@ -25,6 +25,8 @@ class Settings:
     cron_secret: str
     tick_secret: str
     webhook_base_url: str
+    webhook_secret: str
+    public_url: str
 
 
 def load_settings() -> Settings:
@@ -33,6 +35,8 @@ def load_settings() -> Settings:
     database_url = os.getenv("DATABASE_URL", "").strip()
     cron_secret = os.getenv("CRON_SECRET", "").strip()
     webhook_base_url = os.getenv("WEBHOOK_BASE_URL", "").strip()
+    webhook_secret = os.getenv("WEBHOOK_SECRET", "").strip()
+    public_url = os.getenv("PUBLIC_URL", "").strip().rstrip("/")
 
     missing: list[str] = []
     if not telegram_bot_token:
@@ -53,8 +57,12 @@ def load_settings() -> Settings:
         cron_secret=cron_secret,
         tick_secret=cron_secret,
         webhook_base_url=webhook_base_url,
+        webhook_secret=webhook_secret,
+        public_url=public_url,
     )
 
 
 settings = load_settings()
 TICK_SECRET = settings.tick_secret
+WEBHOOK_SECRET = settings.webhook_secret
+PUBLIC_URL = settings.public_url

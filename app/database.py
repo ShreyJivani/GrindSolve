@@ -34,8 +34,8 @@ def normalize_database_url(raw_url: str) -> str:
 
 DATABASE_URL = normalize_database_url(os.getenv("DATABASE_URL", ""))
 
-# pool_pre_ping=True verifies connections before use, recovering cleanly when Neon wakes from sleep.
-engine = create_engine(DATABASE_URL, pool_pre_ping=True)
+# pool_pre_ping=True and pool_recycle=300 handle Neon idle connection closures cleanly.
+engine = create_engine(DATABASE_URL, pool_pre_ping=True, pool_recycle=300)
 
 SessionLocal = sessionmaker(
     bind=engine,

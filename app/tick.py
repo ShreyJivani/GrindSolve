@@ -1,4 +1,4 @@
-"""Stateless daily tick state machine for rollover and IST reminders."""
+"""Stateless daily tick state machine for rollover and IST Telegram notifications."""
 
 from datetime import datetime, time, timedelta
 import logging
@@ -16,6 +16,7 @@ from app.config import (
 )
 from app.models import DailyLog, User
 from app.poller import poll_user
+from app.telegram_send import send_message
 from app.timeutils import IST, now_ist as current_now_ist
 
 logger = logging.getLogger(__name__)
@@ -34,10 +35,29 @@ def _get_active_users(db: Session) -> list[User]:
     )
 
 
-def _record_message(chat_id: int, text: str, dry_run_messages: bool) -> None:
-    """Log outgoing messages in dry-run mode without sending to Telegram."""
+def _deliver_message(chat_id: int, text: str, dry_run_messages: bool) -> str:
+    """Log in dry-run mode or send via Telegram API, never raising."""
     if dry_run_messages:
         logger.info("[DRY RUN] chat_id=%s | %s", chat_id, text)
+        return "ok"
+    try:
+        return send_message(chat_id, text)
+    except Exception as exc:
+        logger.warning("Message delivery failed for chat_id=%s (%s)", chat_id, type(exc).__name__)
+        return "error"
+
+
+def _send_to_user(db: Session, user: User, text: str, dry_run_messages: bool) -> str:
+    """Send a message to a user and deactivate them if Telegram returns 403 forbidden."""
+    res = _deliver_message(user.telegram_chat_id, text, dry_run_messages)
+    if res == "forbidden":
+        user.is_active = False
+        db.commit()
+        logger.warning(
+            "User chat_id=%s blocked the bot (403); marked is_active=False.",
+            user.telegram_chat_id,
+        )
+    return res
 
 
 def _to_ist(dt: datetime) -> datetime:
@@ -45,6 +65,22 @@ def _to_ist(dt: datetime) -> datetime:
     if dt.tzinfo is None:
         return dt.replace(tzinfo=IST)
     return dt.astimezone(IST)
+
+
+def _time_left_until_midnight(current_ist: datetime) -> str:
+    """Format hours and minutes remaining until midnight IST."""
+    next_midnight = datetime.combine(
+        current_ist.date() + timedelta(days=1),
+        time.min,
+        tzinfo=IST,
+    )
+    total_minutes = max(0, int((next_midnight - current_ist).total_seconds() // 60))
+    hours, minutes = divmod(total_minutes, 60)
+    if hours > 0 and minutes > 0:
+        return f"{hours}h {minutes}m"
+    if hours > 0:
+        return f"{hours}h"
+    return f"{minutes}m"
 
 
 def run_tick(
@@ -91,29 +127,47 @@ def run_tick(
             rollover_candidates.append((user, pending_old_log))
 
     for idx, (user, old_log) in enumerate(rollover_candidates):
-        res = poll_user(db, user, day=old_log.log_date)
-        polled_chat_ids.add(user.telegram_chat_id)
+        try:
+            res = poll_user(db, user, day=old_log.log_date)
+            polled_chat_ids.add(user.telegram_chat_id)
 
-        if res in ("skipped", "error"):
-            # Do not penalize when Codeforces cannot be reached; retry next tick.
-            skipped_cf_errors += 1
-        else:
-            db.refresh(old_log)
-            if old_log.status not in ("COMPLETED", "MISSED"):
-                old_log.status = "MISSED"
-                user.current_streak = 0
-                db.commit()
-                newly_missed += 1
-                if user.buddy_chat_id is not None:
-                    buddy_alerts_due += 1
-                    _record_message(
-                        user.buddy_chat_id,
-                        (
+            if res in ("skipped", "error"):
+                # Do not penalize when Codeforces cannot be reached; retry next tick.
+                skipped_cf_errors += 1
+            else:
+                db.refresh(old_log)
+                if old_log.status not in ("COMPLETED", "MISSED"):
+                    old_log.status = "MISSED"
+                    user.current_streak = 0
+                    db.commit()
+                    newly_missed += 1
+
+                    missed_text = (
+                        f"😔 You missed your Codeforces goal on {old_log.log_date.isoformat()}, "
+                        "so your streak reset to 0.\n"
+                        "Fresh start today — solve one problem to start a new streak! 💪"
+                    )
+                    _send_to_user(db, user, missed_text, dry_run_messages)
+
+                    if user.buddy_chat_id is not None:
+                        buddy_alerts_due += 1
+                        buddy_text = (
                             f"👀 Buddy alert: {user.cf_handle} missed their Codeforces goal "
                             f"on {old_log.log_date.isoformat()}."
-                        ),
-                        dry_run_messages,
-                    )
+                        )
+                        buddy_res = _deliver_message(
+                            user.buddy_chat_id, buddy_text, dry_run_messages
+                        )
+                        if buddy_res in ("forbidden", "error") and user.is_active:
+                            _send_to_user(
+                                db,
+                                user,
+                                "⚠️ Your buddy couldn't be reached and should press Start on the bot.",
+                                dry_run_messages,
+                            )
+        except Exception:
+            db.rollback()
+            logger.exception("Unhandled error during rollover for chat_id=%s", user.telegram_chat_id)
 
         if idx < len(rollover_candidates) - 1:
             time_mod.sleep(POLL_DELAY_SECONDS)
@@ -121,6 +175,8 @@ def run_tick(
     # --- b) TODAY: poll every active user not yet COMPLETED or MISSED ---
     today_candidates: list[User] = []
     for user in active_users:
+        if not user.is_active:
+            continue
         today_log = db.scalar(
             select(DailyLog).where(
                 DailyLog.telegram_chat_id == user.telegram_chat_id,
@@ -134,60 +190,72 @@ def run_tick(
     reminder_interval = timedelta(minutes=REMINDER_INTERVAL_MINUTES)
 
     for idx, user in enumerate(today_candidates):
-        res = poll_user(db, user, day=today)
-        polled_chat_ids.add(user.telegram_chat_id)
+        try:
+            res = poll_user(db, user, day=today)
+            polled_chat_ids.add(user.telegram_chat_id)
 
-        if res == "completed":
-            completed_today += 1
-        elif res in ("skipped", "error"):
-            skipped_cf_errors += 1
-        elif res in ("no_new_solves", "progress"):
-            today_log = db.scalar(
-                select(DailyLog).where(
-                    DailyLog.telegram_chat_id == user.telegram_chat_id,
-                    DailyLog.log_date == today,
+            if res == "completed":
+                completed_today += 1
+                db.refresh(user)
+                _send_to_user(
+                    db,
+                    user,
+                    f"✅ Done for today! Streak: {user.current_streak} 🔥",
+                    dry_run_messages,
                 )
-            )
-            if today_log is not None and today_log.status not in ("COMPLETED", "MISSED"):
-                goal = user.daily_target if user.daily_target > 0 else 1
-                if current_ist.hour >= FINAL_CALL_HOUR_IST:
-                    if today_log.status != "FINAL_CALL":
-                        today_log.status = "FINAL_CALL"
-                        db.commit()
-                        final_calls_due += 1
-                        _record_message(
-                            user.telegram_chat_id,
-                            (
-                                f"🚨 Final call! Solved {today_log.problems_solved_count}/{goal} "
-                                f"today ({user.cf_handle}). Solve before midnight IST to keep "
-                                f"your {user.current_streak}-day streak!"
-                            ),
-                            dry_run_messages,
-                        )
-                elif current_ist.hour >= REMINDER_START_HOUR_IST:
-                    due = (
-                        today_log.last_reminded_at is None
-                        or (current_ist - _to_ist(today_log.last_reminded_at)) >= reminder_interval
+            elif res in ("skipped", "error"):
+                skipped_cf_errors += 1
+            elif res in ("no_new_solves", "progress"):
+                today_log = db.scalar(
+                    select(DailyLog).where(
+                        DailyLog.telegram_chat_id == user.telegram_chat_id,
+                        DailyLog.log_date == today,
                     )
-                    today_log.status = "REMINDING"
-                    if due:
-                        today_log.last_reminded_at = current_ist
-                        today_log.reminders_sent += 1
-                        reminders_due += 1
-                        _record_message(
-                            user.telegram_chat_id,
-                            (
-                                f"⏰ Reminder: solved {today_log.problems_solved_count}/{goal} "
-                                f"today ({user.cf_handle}). Keep your {user.current_streak}-day "
-                                "streak alive!"
-                            ),
-                            dry_run_messages,
+                )
+                if today_log is not None and today_log.status not in ("COMPLETED", "MISSED"):
+                    goal = user.daily_target if user.daily_target > 0 else 1
+                    time_left = _time_left_until_midnight(current_ist)
+
+                    if current_ist.hour >= FINAL_CALL_HOUR_IST:
+                        if today_log.status != "FINAL_CALL":
+                            final_text = (
+                                f"🚨 Final call! You've solved {today_log.problems_solved_count} "
+                                f"of {goal} today.\n"
+                                f"Only {time_left} left before midnight IST — protect your "
+                                f"{user.current_streak}-day streak!"
+                            )
+                            send_res = _send_to_user(db, user, final_text, dry_run_messages)
+                            if send_res == "ok":
+                                today_log.status = "FINAL_CALL"
+                                db.commit()
+                                final_calls_due += 1
+                    elif current_ist.hour >= REMINDER_START_HOUR_IST:
+                        due = (
+                            today_log.last_reminded_at is None
+                            or (current_ist - _to_ist(today_log.last_reminded_at))
+                            >= reminder_interval
                         )
-                    db.commit()
-                else:
-                    if today_log.status != "PENDING":
-                        today_log.status = "PENDING"
+                        today_log.status = "REMINDING"
+                        if due:
+                            reminder_text = (
+                                f"⏰ You haven't solved today's Codeforces problem yet "
+                                f"({today_log.problems_solved_count} of {goal}).\n"
+                                f"Your {user.current_streak}-day streak is at risk — "
+                                f"{time_left} left until midnight IST!"
+                            )
+                            send_res = _send_to_user(db, user, reminder_text, dry_run_messages)
+                            if send_res == "ok":
+                                today_log.last_reminded_at = current_ist
+                                today_log.reminders_sent += 1
+                                reminders_due += 1
                         db.commit()
+                    else:
+                        if today_log.status != "PENDING":
+                            today_log.status = "PENDING"
+                            db.commit()
+        except Exception:
+            db.rollback()
+            logger.exception("Unhandled error during daily tick for chat_id=%s", user.telegram_chat_id)
 
         if idx < len(today_candidates) - 1:
             time_mod.sleep(POLL_DELAY_SECONDS)
