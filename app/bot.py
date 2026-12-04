@@ -9,10 +9,11 @@ from telegram import Update
 from telegram.ext import Application, CommandHandler, ContextTypes
 from telegram.request import HTTPXRequest
 
+from app.cache import known_tags, recommend_problem
 from app.codeforces import verify_handle
 from app.config import settings
 from app.database import SessionLocal
-from app.models import DailyLog, SolvedProblem, User
+from app.models import DailyLog, ProblemCache, SolvedProblem, User
 from app.poller import poll_user, seed_history
 from app.timeutils import today_ist
 
@@ -34,6 +35,7 @@ def _handle_start_sync(chat_id: int) -> str:
                 "Commands:\n"
                 "/register <handle> — link or change your Codeforces handle\n"
                 "/streak — check today's progress and streak\n"
+                "/recommend [tag] — get a recommended unsolved problem\n"
                 "/settings — view or update your rules"
             )
 
@@ -44,6 +46,7 @@ def _handle_start_sync(chat_id: int) -> str:
         "Commands:\n"
         "/register <handle> — link your Codeforces handle\n"
         "/streak — check today's progress and streak\n"
+        "/recommend [tag] — get a recommended unsolved problem\n"
         "/settings — view or update your rules"
     )
 
@@ -239,6 +242,43 @@ def _handle_settings_sync(chat_id: int, args: list[str]) -> str:
         return "❌ Unknown setting. Send /settings to see valid options."
 
 
+def _handle_recommend_sync(chat_id: int, tag: str | None) -> str:
+    """Recommend one unsolved Codeforces problem matching user settings and optional tag."""
+    with SessionLocal() as db:
+        user = db.get(User, chat_id)
+        if user is None or not user.cf_handle:
+            return "ℹ️ You aren't registered yet. Use /register <handle> first."
+
+        has_cache = db.scalar(select(ProblemCache.problem_key).limit(1)) is not None
+        if not has_cache:
+            return "⏳ The problem list is still being prepared. Please try again in about 10 minutes."
+
+        cleaned_tag = tag.strip() if tag and tag.strip() else None
+        if cleaned_tag is not None:
+            all_tags = known_tags(db)
+            if cleaned_tag.lower() not in {t.lower() for t in all_tags}:
+                sample = ", ".join(all_tags[:15])
+                if sample:
+                    return f"❌ '{cleaned_tag}' isn't a known tag.\nExample tags: {sample}"
+                return f"❌ '{cleaned_tag}' isn't a known tag."
+
+        problem = recommend_problem(db, user, tag=cleaned_tag)
+        if problem is None:
+            return (
+                "😅 No matching unsolved problem found right now. "
+                "Try a different tag or lower your min rating in /settings."
+            )
+
+        tags_str = ", ".join(problem["tags"]) if problem["tags"] else "none"
+        link = f"https://codeforces.com/problemset/problem/{problem['contest_id']}/{problem['index']}"
+        return (
+            f"🎯 {problem['name']}\n"
+            f"📊 Rating: {problem['rating']}\n"
+            f"🏷️ Tags: {tags_str}\n"
+            f"🔗 {link}"
+        )
+
+
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if update.effective_chat is None or update.effective_message is None:
         return
@@ -289,6 +329,18 @@ async def settings_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         await update.effective_message.reply_text("⚠️ Something went wrong, try again.")
 
 
+async def recommend_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if update.effective_chat is None or update.effective_message is None:
+        return
+    try:
+        tag = " ".join(context.args).strip() if context.args else None
+        reply = await asyncio.to_thread(_handle_recommend_sync, update.effective_chat.id, tag)
+        await update.effective_message.reply_text(reply)
+    except Exception:
+        logger.exception("Unhandled error in /recommend for chat_id=%s", update.effective_chat.id)
+        await update.effective_message.reply_text("⚠️ Something went wrong, try again.")
+
+
 def build_application(force_ipv4: bool = False) -> Application:
     """Create and configure the python-telegram-bot Application with command handlers."""
     builder = Application.builder().token(settings.telegram_bot_token)
@@ -323,4 +375,5 @@ def build_application(force_ipv4: bool = False) -> Application:
     application.add_handler(CommandHandler("register", register_command))
     application.add_handler(CommandHandler("streak", streak_command))
     application.add_handler(CommandHandler("settings", settings_command))
+    application.add_handler(CommandHandler("recommend", recommend_command))
     return application

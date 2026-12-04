@@ -93,7 +93,7 @@ async def webhook(
     return {"ok": True}
 
 
-def _run_tick_sync() -> dict[str, int]:
+def _run_tick_sync() -> dict[str, Any]:
     """Open a DB session inside the worker thread and execute one tick."""
     with SessionLocal() as db:
         return run_tick(db, dry_run_messages=False)

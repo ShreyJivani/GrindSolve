@@ -21,7 +21,11 @@ _rate_lock = threading.Lock()
 _last_request_ts: float | None = None
 
 
-def _cf_get(path: str, params: dict[str, Any] | None = None) -> tuple[bool, Any]:
+def _cf_get(
+    path: str,
+    params: dict[str, Any] | None = None,
+    timeout: float = CF_TIMEOUT_SECONDS,
+) -> tuple[bool, Any]:
     """Perform a rate-limited GET against Codeforces API, returning (ok, data_or_error)."""
     global _last_request_ts
 
@@ -39,7 +43,7 @@ def _cf_get(path: str, params: dict[str, Any] | None = None) -> tuple[bool, Any]
                 url,
                 params=params,
                 headers=CF_HEADERS,
-                timeout=CF_TIMEOUT_SECONDS,
+                timeout=timeout,
             )
         except requests.Timeout as exc:
             logger.warning("Codeforces timeout on %s: %s", path, exc)
@@ -121,6 +125,54 @@ def fetch_all_submissions(handle: str) -> list[dict[str, Any]] | None:
     if not ok or not isinstance(data, list):
         return None
     return data
+
+
+def fetch_problemset() -> list[dict[str, Any]] | None:
+    """Fetch the full Codeforces problemset merged with solvedCount statistics."""
+    ok, data = _cf_get("problemset.problems", timeout=30)
+    if not ok or not isinstance(data, dict):
+        return None
+
+    problems = data.get("problems")
+    if not isinstance(problems, list):
+        return None
+
+    stats_by_pair: dict[tuple[Any, Any], int] = {}
+    stats = data.get("problemStatistics")
+    if isinstance(stats, list):
+        for stat in stats:
+            if not isinstance(stat, dict):
+                continue
+            solved_count = stat.get("solvedCount")
+            if isinstance(solved_count, int) and not isinstance(solved_count, bool):
+                stats_by_pair[(stat.get("contestId"), stat.get("index"))] = solved_count
+
+    merged: list[dict[str, Any]] = []
+    for prob in problems:
+        if not isinstance(prob, dict):
+            continue
+        contest_id = prob.get("contestId")
+        clean_contest_id = (
+            contest_id if isinstance(contest_id, int) and not isinstance(contest_id, bool) else None
+        )
+        index = str(prob.get("index", ""))
+        rating = prob.get("rating")
+        clean_rating = rating if isinstance(rating, int) and not isinstance(rating, bool) else None
+        tags = [str(tag) for tag in (prob.get("tags") or [])]
+
+        merged.append(
+            {
+                "key": problem_key(prob),
+                "contestId": clean_contest_id,
+                "index": index,
+                "name": str(prob.get("name", "")),
+                "rating": clean_rating,
+                "tags": tags,
+                "solved_count": stats_by_pair.get((clean_contest_id, index), 0),
+            }
+        )
+
+    return merged
 
 
 def problem_key(problem: dict[str, Any]) -> str:

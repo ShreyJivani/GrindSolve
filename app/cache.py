@@ -1,0 +1,165 @@
+"""Codeforces problem cache synchronization, tag discovery, and recommendations."""
+
+from datetime import datetime
+import logging
+import random
+from typing import Any
+
+from sqlalchemy import func, select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.orm import Session
+
+from app.codeforces import fetch_problemset
+from app.models import ProblemCache, SolvedProblem, User
+from app.timeutils import IST, now_ist as current_now_ist
+
+logger = logging.getLogger(__name__)
+
+
+def _to_ist(dt: datetime) -> datetime:
+    """Return a timezone-aware IST datetime."""
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=IST)
+    return dt.astimezone(IST)
+
+
+def sync_problems_cache(db: Session) -> str:
+    """Fetch full Codeforces problemset and bulk upsert into problems_cache."""
+    problems = fetch_problemset()
+    if problems is None:
+        return "skipped"
+
+    try:
+        synced_at = current_now_ist()
+
+        # Deduplicate by problem_key before PostgreSQL ON CONFLICT DO UPDATE.
+        rows_by_key: dict[str, dict[str, Any]] = {}
+        for item in problems:
+            key = str(item.get("key") or "")[:255]
+            if not key:
+                continue
+            rows_by_key[key] = {
+                "problem_key": key,
+                "name": str(item.get("name") or "")[:255],
+                "rating": item.get("rating"),
+                "tags": ",".join(str(t) for t in (item.get("tags") or [])),
+                "contest_id": item.get("contestId"),
+                "index": str(item.get("index") or "")[:16],
+                "solved_count": item.get("solved_count"),
+                "last_synced_at": synced_at,
+            }
+
+        rows = list(rows_by_key.values())
+        chunk_size = 500
+        for i in range(0, len(rows), chunk_size):
+            stmt = pg_insert(ProblemCache).values(rows[i : i + chunk_size])
+            upsert_stmt = stmt.on_conflict_do_update(
+                index_elements=[ProblemCache.problem_key],
+                set_={
+                    "name": stmt.excluded.name,
+                    "rating": stmt.excluded.rating,
+                    "tags": stmt.excluded.tags,
+                    "contest_id": stmt.excluded.contest_id,
+                    "index": stmt.excluded.index,
+                    "solved_count": stmt.excluded.solved_count,
+                    "last_synced_at": stmt.excluded.last_synced_at,
+                },
+            )
+            db.execute(upsert_stmt)
+
+        db.commit()
+        return "synced"
+    except Exception:
+        db.rollback()
+        logger.exception("Failed syncing problems_cache")
+        return "skipped"
+
+
+def cache_needs_sync(db: Session, now_ist: datetime) -> bool:
+    """Return True if cache is empty or newest sync is from an earlier IST day at/after 03:00."""
+    current_ist = _to_ist(now_ist)
+    newest_sync = db.scalar(select(func.max(ProblemCache.last_synced_at)))
+    if newest_sync is None:
+        return True
+
+    newest_ist = _to_ist(newest_sync)
+    return newest_ist.date() < current_ist.date() and current_ist.hour >= 3
+
+
+def known_tags(db: Session) -> list[str]:
+    """Return sorted list of all distinct problem tags present in problems_cache."""
+    tag_set: set[str] = set()
+    for tags_str in db.scalars(select(ProblemCache.tags)):
+        if not tags_str:
+            continue
+        for raw_tag in tags_str.split(","):
+            cleaned = raw_tag.strip()
+            if cleaned:
+                tag_set.add(cleaned)
+    return sorted(tag_set)
+
+
+def recommend_problem(
+    db: Session,
+    user: User,
+    tag: str | None = None,
+) -> dict[str, Any] | None:
+    """Pick an unsolved rated problem matching user's rating band and optional tag."""
+    low = user.min_rating if (user.min_rating is not None and user.min_rating > 0) else 800
+    target_tag = tag.strip().lower() if tag and tag.strip() else None
+
+    solved_keys = set(
+        db.scalars(
+            select(SolvedProblem.problem_key).where(
+                SolvedProblem.telegram_chat_id == user.telegram_chat_id
+            )
+        )
+    )
+
+    rated_problems = list(
+        db.scalars(
+            select(ProblemCache).where(
+                ProblemCache.rating.is_not(None),
+                ProblemCache.rating >= low,
+                ProblemCache.contest_id.is_not(None),
+            )
+        )
+    )
+
+    candidates: list[ProblemCache] = []
+    for prob in rated_problems:
+        if prob.problem_key in solved_keys:
+            continue
+        if target_tag is not None:
+            prob_tags = {t.strip().lower() for t in prob.tags.split(",") if t.strip()}
+            if target_tag not in prob_tags:
+                continue
+        candidates.append(prob)
+
+    if not candidates:
+        return None
+
+    upper = min(low + 200, 3500)
+    matches: list[ProblemCache] = []
+    while True:
+        matches = [c for c in candidates if c.rating is not None and c.rating <= upper]
+        if matches or upper >= 3500:
+            break
+        upper = min(upper + 200, 3500)
+
+    if not matches:
+        return None
+
+    weights = [max(1, (c.solved_count or 0) + 1) for c in matches]
+    chosen = random.choices(matches, weights=weights, k=1)[0]
+    tags_list = [t.strip() for t in chosen.tags.split(",") if t.strip()]
+
+    return {
+        "key": chosen.problem_key,
+        "name": chosen.name,
+        "rating": chosen.rating,
+        "tags": tags_list,
+        "contest_id": chosen.contest_id,
+        "index": chosen.index,
+        "solved_count": chosen.solved_count,
+    }

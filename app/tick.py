@@ -3,9 +3,12 @@
 from datetime import datetime, time, timedelta
 import logging
 import time as time_mod
+from typing import Any
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
+
+from app.cache import cache_needs_sync, sync_problems_cache
 
 from app.config import (
     FINAL_CALL_HOUR_IST,
@@ -87,7 +90,7 @@ def run_tick(
     db: Session,
     now_ist: datetime | None = None,
     dry_run_messages: bool = True,
-) -> dict[str, int]:
+) -> dict[str, Any]:
     """Run one stateless rollover + daily polling/reminder tick in IST."""
     current_ist = current_now_ist() if now_ist is None else _to_ist(now_ist)
 
@@ -260,6 +263,16 @@ def run_tick(
         if idx < len(today_candidates) - 1:
             time_mod.sleep(POLL_DELAY_SECONDS)
 
+    # --- c) DAILY CACHE SYNC: runs at end so polling/messaging is never delayed ---
+    cache_sync = "not_needed"
+    try:
+        if cache_needs_sync(db, current_ist):
+            cache_sync = sync_problems_cache(db)
+    except Exception:
+        db.rollback()
+        logger.exception("Unexpected error during problems_cache sync in run_tick")
+        cache_sync = "skipped"
+
     return {
         "users_polled": len(polled_chat_ids),
         "completed_today": completed_today,
@@ -268,4 +281,5 @@ def run_tick(
         "final_calls_due": final_calls_due,
         "buddy_alerts_due": buddy_alerts_due,
         "skipped_cf_errors": skipped_cf_errors,
+        "cache_sync": cache_sync,
     }
