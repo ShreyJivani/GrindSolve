@@ -1,0 +1,465 @@
+"""Pure Telegram UI builders returning (html_text, InlineKeyboardMarkup)."""
+
+import html
+from typing import Any
+from urllib.parse import quote
+
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+
+from app.models import User
+from app.user_settings import (
+    ALLOWED_DIVS,
+    RATING_PRESETS,
+    describe_interval,
+    format_contest_divs,
+    format_minute,
+    get_settings,
+)
+
+INTERVAL_CHIPS: list[tuple[int, str]] = [
+    (30, "30m"),
+    (60, "1h"),
+    (90, "1.5h"),
+    (120, "2h"),
+    (180, "3h"),
+]
+
+CONTEST_DIV_CHIPS: dict[str, str] = {
+    "1": "Div. 1",
+    "2": "Div. 2",
+    "3": "Div. 3",
+    "4": "Div. 4",
+    "edu": "Educational",
+    "other": "Other (Global, CodeTON...)",
+}
+
+
+def build_unregistered_screen() -> tuple[str, InlineKeyboardMarkup]:
+    """Build prompt asking an unregistered user to run /register first."""
+    text = (
+        "ℹ️ <b>Please /register your Codeforces handle first.</b>\n\n"
+        "Send:\n"
+        "<code>/register your_codeforces_handle</code>\n\n"
+        "Once linked, tap /menu anytime for your dashboard, recommendations, and settings."
+    )
+    return text, InlineKeyboardMarkup([])
+
+
+def build_error_screen(back_callback: str = "m:home") -> tuple[str, InlineKeyboardMarkup]:
+    """Build generic error fallback screen with a Back button."""
+    return (
+        "⚠️ Something went wrong, please try again.",
+        InlineKeyboardMarkup([[InlineKeyboardButton("⬅ Back", callback_data=back_callback)]]),
+    )
+
+
+def build_action_result(
+    text: str,
+    *,
+    back_callback: str = "m:home",
+    back_label: str = "⬅ Menu",
+    extra_rows: list[list[InlineKeyboardButton]] | None = None,
+) -> tuple[str, InlineKeyboardMarkup]:
+    """Escape plain-text command output for HTML and attach navigation button(s)."""
+    rows: list[list[InlineKeyboardButton]] = list(extra_rows or [])
+    rows.append([InlineKeyboardButton(back_label, callback_data=back_callback)])
+    return html.escape(text), InlineKeyboardMarkup(rows)
+
+
+def build_main_menu(
+    user: User,
+    *,
+    solved_today: int = 0,
+    today_status: str = "PENDING",
+    public_url: str = "",
+) -> tuple[str, InlineKeyboardMarkup]:
+    """Build the interactive main menu from the user's cached DB state."""
+    handle = user.cf_handle or "coder"
+    safe_handle = html.escape(handle)
+    safe_status = html.escape(today_status)
+    goal = user.daily_target if (user.daily_target is not None and user.daily_target > 0) else 1
+    current_streak = 0 if user.current_streak is None else int(user.current_streak)
+    longest_streak = 0 if user.longest_streak is None else int(user.longest_streak)
+
+    text = (
+        f"👋 <b>Hi, {safe_handle}!</b>\n"
+        f"🔥 Streak: <b>{current_streak}</b> day(s) (best: {longest_streak})\n"
+        f"📅 Today ({safe_status}): <b>{solved_today} of {goal}</b> solved today"
+    )
+
+    rows: list[list[InlineKeyboardButton]] = [
+        [
+            InlineKeyboardButton("📊 Streak", callback_data="m:streak"),
+            InlineKeyboardButton("💡 Recommend", callback_data="m:rec"),
+        ],
+        [
+            InlineKeyboardButton("🏆 Leaderboard", callback_data="m:lb"),
+            InlineKeyboardButton("📅 Contests", callback_data="m:contests"),
+        ],
+        [
+            InlineKeyboardButton("🔄 Sync streak", callback_data="m:sync"),
+            InlineKeyboardButton("⚙️ Settings", callback_data="s:home"),
+        ],
+    ]
+
+    cleaned_url = public_url.strip().rstrip("/")
+    if cleaned_url.startswith("https://") and user.cf_handle:
+        dashboard_url = f"{cleaned_url}/?h={quote(user.cf_handle, safe='')}"
+        rows.append([InlineKeyboardButton("📈 Dashboard", url=dashboard_url)])
+
+    return text, InlineKeyboardMarkup(rows)
+
+
+def build_settings_home(user: User) -> tuple[str, InlineKeyboardMarkup]:
+    """Build the Settings Home summary screen and category buttons."""
+    s = get_settings(user)
+    safe_handle = html.escape(user.cf_handle or "coder")
+    target = 1 if user.daily_target is None else int(user.daily_target)
+    rating_val = 800 if user.min_rating is None else int(user.min_rating)
+    min_rating = "None (0)" if rating_val == 0 else str(rating_val)
+    rem_state = "ON" if s["reminders_enabled"] else "OFF"
+    rem_start = format_minute(s["reminder_start_minute"])
+    rem_interval = describe_interval(s["reminder_interval_minutes"])
+    fc_state = "ON" if s["final_call_enabled"] else "OFF"
+    fc_time = format_minute(s["final_call_minute"])
+    ca_state = "ON" if s["contest_alerts_enabled"] else "OFF"
+    ca_divs = html.escape(format_contest_divs(s["contest_divs"]))
+    timing_parts = []
+    if s["contest_alert_day"]:
+        timing_parts.append("1 day")
+    if s["contest_alert_hour"]:
+        timing_parts.append("1 hour")
+    ca_timing = ", ".join(timing_parts) if timing_parts else "none"
+    repeats = "ON" if user.count_repeats else "OFF"
+    attempts = "ON" if user.count_attempts else "OFF"
+    buddy = f"<code>{user.buddy_chat_id}</code>" if user.buddy_chat_id is not None else "not set"
+
+    text = (
+        f"⚙️ <b>Settings for {safe_handle}</b>\n\n"
+        f"• <b>Reminders:</b> {rem_state} ({rem_start} IST, {rem_interval})\n"
+        f"• <b>Final call:</b> {fc_state} ({fc_time} IST)\n"
+        f"• <b>Daily goal:</b> {target} problem(s), min rating {min_rating}\n"
+        f"• <b>Contest alerts:</b> {ca_state} ({ca_divs}; {ca_timing} before)\n"
+        f"• <b>Streak rules:</b> repeats {repeats}, attempts {attempts}\n"
+        f"• <b>Buddy:</b> {buddy}"
+    )
+
+    keyboard = InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton("⏰ Reminders", callback_data="rem:v"),
+                InlineKeyboardButton("🎯 Daily goal", callback_data="goal:v"),
+            ],
+            [
+                InlineKeyboardButton("📅 Contest alerts", callback_data="con:v"),
+                InlineKeyboardButton("🔁 Streak rules", callback_data="rule:v"),
+            ],
+            [
+                InlineKeyboardButton("👥 Buddy", callback_data="bud:v"),
+                InlineKeyboardButton("⬅ Menu", callback_data="m:home"),
+            ],
+        ]
+    )
+    return text, keyboard
+
+
+def build_reminders_screen(user: User) -> tuple[str, InlineKeyboardMarkup]:
+    """Build the Reminders settings editor screen."""
+    s = get_settings(user)
+    start_str = format_minute(s["reminder_start_minute"])
+    fc_str = format_minute(s["final_call_minute"])
+    interval_desc = describe_interval(s["reminder_interval_minutes"])
+    rem_badge = "🔔 Reminders: ON" if s["reminders_enabled"] else "🔕 Reminders: OFF"
+    fc_badge = "🚨 Final call: ON" if s["final_call_enabled"] else "🚨 Final call: OFF"
+
+    text = (
+        "⏰ <b>Reminder Settings</b>\n\n"
+        f"• <b>Daily reminders:</b> {'ON' if s['reminders_enabled'] else 'OFF'}\n"
+        f"• <b>First reminder:</b> {start_str} IST\n"
+        f"• <b>Repeat frequency:</b> {interval_desc}\n"
+        f"• <b>Final call:</b> {'ON' if s['final_call_enabled'] else 'OFF'} ({fc_str} IST)\n\n"
+        "<i>Note: the day always ends at midnight IST.</i>"
+    )
+
+    freq_row = [
+        InlineKeyboardButton(
+            f"✅ {label}" if s["reminder_interval_minutes"] == mins else label,
+            callback_data=f"rem:int:{mins}",
+        )
+        for mins, label in INTERVAL_CHIPS
+    ]
+
+    keyboard = InlineKeyboardMarkup(
+        [
+            [InlineKeyboardButton(rem_badge, callback_data="rem:tgl")],
+            [
+                InlineKeyboardButton("−30m", callback_data="rem:st:-"),
+                InlineKeyboardButton(f"⏰ First reminder: {start_str}", callback_data="rem:noop"),
+                InlineKeyboardButton("+30m", callback_data="rem:st:+"),
+            ],
+            freq_row,
+            [InlineKeyboardButton(fc_badge, callback_data="fin:tgl")],
+            [
+                InlineKeyboardButton("−30m", callback_data="fin:t:-"),
+                InlineKeyboardButton(f"🚨 Final call time: {fc_str}", callback_data="rem:noop"),
+                InlineKeyboardButton("+30m", callback_data="fin:t:+"),
+            ],
+            [InlineKeyboardButton("⬅ Back", callback_data="s:home")],
+        ]
+    )
+    return text, keyboard
+
+
+def build_daily_goal_screen(user: User) -> tuple[str, InlineKeyboardMarkup]:
+    """Build the Daily Goal settings screen (target 1-10 and minimum rating)."""
+    target = 1 if user.daily_target is None else int(user.daily_target)
+    rating_val = 800 if user.min_rating is None else int(user.min_rating)
+    min_label = "None (0)" if rating_val == 0 else str(rating_val)
+    text = (
+        "🎯 <b>Daily Goal Settings</b>\n\n"
+        f"• <b>Daily target:</b> {target} problem(s) per day (1–10)\n"
+        f"• <b>Minimum rating:</b> {min_label} (0 = no minimum, or 800–3500)"
+    )
+
+    preset_buttons = [
+        InlineKeyboardButton(
+            ("✅ " if rating_val == val else "") + ("None" if val == 0 else str(val)),
+            callback_data=f"goal:mr:{val}",
+        )
+        for val in RATING_PRESETS
+    ]
+
+    keyboard = InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton("−", callback_data="goal:t:-"),
+                InlineKeyboardButton(f"🎯 Target: {target}", callback_data="goal:noop"),
+                InlineKeyboardButton("+", callback_data="goal:t:+"),
+            ],
+            preset_buttons[:4],
+            preset_buttons[4:],
+            [
+                InlineKeyboardButton("−100", callback_data="goal:mr:-"),
+                InlineKeyboardButton(f"📊 Min: {min_label}", callback_data="goal:noop"),
+                InlineKeyboardButton("+100", callback_data="goal:mr:+"),
+            ],
+            [InlineKeyboardButton("⬅ Back", callback_data="s:home")],
+        ]
+    )
+    return text, keyboard
+
+
+def build_contest_alerts_screen(user: User) -> tuple[str, InlineKeyboardMarkup]:
+    """Build the Contest Alerts settings screen with division grid and timing toggles."""
+    s = get_settings(user)
+    selected_divs = set(s["contest_divs"])
+    ca_badge = "🔔 Contest alerts: ON" if s["contest_alerts_enabled"] else "🔕 Contest alerts: OFF"
+
+    text = (
+        "📅 <b>Contest Alert Settings</b>\n\n"
+        f"• <b>Alerts:</b> {'ON' if s['contest_alerts_enabled'] else 'OFF'}\n"
+        f"• <b>Divisions:</b> {html.escape(format_contest_divs(s['contest_divs']))}\n"
+        "• <b>Alert timing:</b> "
+        + (
+            " &amp; ".join(
+                p
+                for p, enabled in (
+                    ("1 day before", s["contest_alert_day"]),
+                    ("1 hour before", s["contest_alert_hour"]),
+                )
+                if enabled
+            )
+            or "none"
+        )
+    )
+
+    div_buttons = [
+        InlineKeyboardButton(
+            ("✅ " if tok in selected_divs else "⬜ ") + CONTEST_DIV_CHIPS[tok],
+            callback_data=f"con:div:{tok}",
+        )
+        for tok in ALLOWED_DIVS
+    ]
+
+    keyboard = InlineKeyboardMarkup(
+        [
+            [InlineKeyboardButton(ca_badge, callback_data="con:tgl")],
+            div_buttons[:3],
+            div_buttons[3:],
+            [
+                InlineKeyboardButton(
+                    ("✅ " if s["contest_alert_day"] else "⬜ ") + "1 day before",
+                    callback_data="con:tm:day",
+                ),
+                InlineKeyboardButton(
+                    ("✅ " if s["contest_alert_hour"] else "⬜ ") + "1 hour before",
+                    callback_data="con:tm:hour",
+                ),
+            ],
+            [InlineKeyboardButton("⬅ Back", callback_data="s:home")],
+        ]
+    )
+    return text, keyboard
+
+
+def build_streak_rules_screen(user: User) -> tuple[str, InlineKeyboardMarkup]:
+    """Build the Streak Rules toggle screen with explanations."""
+    rep_state = "ON" if user.count_repeats else "OFF"
+    att_state = "ON" if user.count_attempts else "OFF"
+    text = (
+        "🔁 <b>Streak Rules</b>\n\n"
+        f"• <b>Count repeated problems ({rep_state}):</b> "
+        "Re-solving an older problem also counts toward today's goal.\n"
+        f"• <b>Count wrong attempts ({att_state}):</b> "
+        "Any qualifying submission (including wrong answers) counts toward today's goal.\n\n"
+        "<i>Keeping both OFF is the strict default.</i>"
+    )
+    keyboard = InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton(
+                    f"🔁 Count repeated problems: {rep_state}",
+                    callback_data="rule:rep",
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    f"🧪 Count wrong attempts: {att_state}",
+                    callback_data="rule:att",
+                )
+            ],
+            [InlineKeyboardButton("⬅ Back", callback_data="s:home")],
+        ]
+    )
+    return text, keyboard
+
+
+def build_buddy_screen(user: User) -> tuple[str, InlineKeyboardMarkup]:
+    """Build the Buddy accountability settings screen."""
+    buddy_label = (
+        f"<code>{user.buddy_chat_id}</code>"
+        if user.buddy_chat_id is not None
+        else "not set"
+    )
+    text = (
+        "👥 <b>Accountability Buddy</b>\n\n"
+        f"• <b>Current buddy:</b> {buddy_label}\n\n"
+        "Your buddy receives an alert if you miss your daily goal."
+    )
+    rows: list[list[InlineKeyboardButton]] = [
+        [InlineKeyboardButton("🔗 Create invite link", callback_data="bud:inv")]
+    ]
+    if user.buddy_chat_id is not None:
+        rows.append([InlineKeyboardButton("❌ Remove buddy", callback_data="bud:off")])
+    rows.append([InlineKeyboardButton("⬅ Back", callback_data="s:home")])
+    return text, InlineKeyboardMarkup(rows)
+
+
+def build_buddy_invite_link_screen(invite_url: str) -> tuple[str, InlineKeyboardMarkup]:
+    """Build the invite link share screen."""
+    safe_url = html.escape(invite_url)
+    text = (
+        "🔗 <b>Buddy Invite Link</b>\n\n"
+        "Send this link to your buddy. When they open it and tap <b>Accept</b>, "
+        "they'll be set as your accountability buddy:\n\n"
+        f"{safe_url}"
+    )
+    return text, InlineKeyboardMarkup([[InlineKeyboardButton("⬅ Back", callback_data="bud:v")]])
+
+
+def build_buddy_remove_confirm_screen(buddy_chat_id: int | None) -> tuple[str, InlineKeyboardMarkup]:
+    """Build confirmation prompt before clearing buddy_chat_id."""
+    buddy_str = f"<code>{buddy_chat_id}</code>" if buddy_chat_id is not None else "your buddy"
+    text = f"❓ Remove {buddy_str} as your accountability buddy?"
+    keyboard = InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton("✅ Yes, remove", callback_data="bud:off:y"),
+                InlineKeyboardButton("Cancel", callback_data="bud:v"),
+            ]
+        ]
+    )
+    return text, keyboard
+
+
+def build_buddy_request_screen(
+    inviter_handle: str, inviter_chat_id: int
+) -> tuple[str, InlineKeyboardMarkup]:
+    """Build the Accept / Decline prompt shown when opening a valid buddy invite."""
+    safe_handle = html.escape(inviter_handle)
+    text = (
+        f"👥 <b>{safe_handle}</b> would like you as their accountability buddy.\n"
+        "You'll get a message if they miss a day."
+    )
+    keyboard = InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton("✅ Accept", callback_data=f"bud:ok:{inviter_chat_id}"),
+                InlineKeyboardButton("❌ Decline", callback_data="bud:no"),
+            ]
+        ]
+    )
+    return text, keyboard
+
+
+def build_recommend_problem_screen(
+    problem: dict[str, Any], *, active_tag: str | None = None
+) -> tuple[str, InlineKeyboardMarkup]:
+    """Build HTML problem recommendation card with Another/Tag/Menu buttons."""
+    safe_name = html.escape(str(problem["name"]))
+    tags_list = [html.escape(str(t)) for t in (problem.get("tags") or [])]
+    tags_str = ", ".join(tags_list) if tags_list else "none"
+    rating = problem.get("rating")
+    rating_str = str(rating) if rating is not None else "unrated"
+    link = f"https://codeforces.com/problemset/problem/{problem['contest_id']}/{problem['index']}"
+
+    tag_line = (
+        f"🏷️ Filter: <code>{html.escape(active_tag)}</code>\n" if active_tag else ""
+    )
+    text = (
+        f"🎯 <b>{safe_name}</b>\n"
+        f"{tag_line}"
+        f"📊 Rating: {rating_str}\n"
+        f"🏷️ Tags: {tags_str}\n"
+        f"🔗 {html.escape(link)}"
+    )
+
+    more_cb = "rec:more"
+    if active_tag:
+        candidate = f"rec:more:{active_tag}"
+        if len(candidate.encode("utf-8")) <= 64:
+            more_cb = candidate
+
+    keyboard = InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton("🎲 Another one", callback_data=more_cb),
+                InlineKeyboardButton("🏷 Pick a tag", callback_data="rec:tag"),
+            ],
+            [InlineKeyboardButton("⬅ Menu", callback_data="m:home")],
+        ]
+    )
+    return text, keyboard
+
+
+def build_recommend_tags_screen(tags: list[str]) -> tuple[str, InlineKeyboardMarkup]:
+    """Build up to 12 tag chips (skipping any exceeding 64-byte callback_data limit)."""
+    safe_buttons: list[InlineKeyboardButton] = []
+    for raw_tag in tags:
+        cb = f"rec:tag:{raw_tag}"
+        if len(cb.encode("utf-8")) > 64:
+            continue
+        safe_buttons.append(InlineKeyboardButton(raw_tag, callback_data=cb))
+        if len(safe_buttons) >= 12:
+            break
+
+    rows: list[list[InlineKeyboardButton]] = [
+        safe_buttons[i : i + 3] for i in range(0, len(safe_buttons), 3)
+    ]
+    rows.append([InlineKeyboardButton("⬅ Menu", callback_data="m:home")])
+
+    text = (
+        "🏷 <b>Pick a problem tag</b>\n\n"
+        + ("Choose a tag below to get a matching recommendation:" if safe_buttons else "No tags available yet.")
+    )
+    return text, InlineKeyboardMarkup(rows)

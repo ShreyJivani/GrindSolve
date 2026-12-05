@@ -1,5 +1,6 @@
 """Codeforces problem cache synchronization, tag discovery, and recommendations."""
 
+from collections import Counter
 from datetime import datetime
 import logging
 import random
@@ -97,6 +98,20 @@ def known_tags(db: Session) -> list[str]:
             if cleaned:
                 tag_set.add(cleaned)
     return sorted(tag_set)
+
+
+def top_tags(db: Session, limit: int = 12) -> list[str]:
+    """Return up to `limit` most common tags in problems_cache ordered by frequency."""
+    counts: Counter[str] = Counter()
+    for tags_str in db.scalars(select(ProblemCache.tags)):
+        if not tags_str:
+            continue
+        for raw_tag in tags_str.split(","):
+            cleaned = raw_tag.strip()
+            if cleaned:
+                counts[cleaned] += 1
+    ranked = sorted(counts.items(), key=lambda item: (-item[1], item[0].lower()))
+    return [tag for tag, _ in ranked[: max(0, limit)]]
 
 
 def recommend_problem(

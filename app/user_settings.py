@@ -1,10 +1,13 @@
-"""Validated per-user reminder and contest alert settings and formatting helpers."""
+"""Validated per-user reminder, goal, rule, buddy, and contest settings helpers."""
 
+import hashlib
+import hmac
 import re
 from typing import Any
 
 from sqlalchemy.orm import Session
 
+from app.config import settings
 from app.models import User
 
 ALLOWED_INTERVALS: list[int] = [30, 60, 90, 120, 180]
@@ -24,6 +27,12 @@ REMINDER_START_MAX = 22 * 60    # 22:00 IST (1320)
 FINAL_CALL_MIN = 12 * 60        # 12:00 IST (720)
 FINAL_CALL_MAX = 23 * 60 + 30   # 23:30 IST (1410)
 STEP_MINUTES = 30
+DAILY_TARGET_MIN = 1
+DAILY_TARGET_MAX = 10
+MIN_RATING_MIN = 800
+MIN_RATING_MAX = 3500
+RATING_PRESETS: list[int] = [0, 800, 1000, 1200, 1400, 1600, 1800, 2000]
+_BUDDY_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}\Z")
 
 
 def _is_strict_int(value: Any) -> bool:
@@ -98,16 +107,17 @@ def format_contest_divs(divs: list[str] | set[str]) -> str:
 
 def get_settings(user: User) -> dict[str, Any]:
     """Return a clean dictionary of all reminder and contest settings for a user."""
+    raw_divs = "3,4" if user.contest_divs is None else user.contest_divs
     return {
-        "reminders_enabled": bool(user.reminders_enabled),
-        "reminder_start_minute": int(user.reminder_start_minute),
-        "reminder_interval_minutes": int(user.reminder_interval_minutes),
-        "final_call_enabled": bool(user.final_call_enabled),
-        "final_call_minute": int(user.final_call_minute),
-        "contest_alerts_enabled": bool(user.contest_alerts_enabled),
-        "contest_divs": parse_contest_divs(user.contest_divs),
-        "contest_alert_day": bool(user.contest_alert_day),
-        "contest_alert_hour": bool(user.contest_alert_hour),
+        "reminders_enabled": True if user.reminders_enabled is None else bool(user.reminders_enabled),
+        "reminder_start_minute": 1080 if user.reminder_start_minute is None else int(user.reminder_start_minute),
+        "reminder_interval_minutes": 60 if user.reminder_interval_minutes is None else int(user.reminder_interval_minutes),
+        "final_call_enabled": True if user.final_call_enabled is None else bool(user.final_call_enabled),
+        "final_call_minute": 1320 if user.final_call_minute is None else int(user.final_call_minute),
+        "contest_alerts_enabled": True if user.contest_alerts_enabled is None else bool(user.contest_alerts_enabled),
+        "contest_divs": parse_contest_divs(raw_divs),
+        "contest_alert_day": True if user.contest_alert_day is None else bool(user.contest_alert_day),
+        "contest_alert_hour": True if user.contest_alert_hour is None else bool(user.contest_alert_hour),
     }
 
 
@@ -159,11 +169,12 @@ def set_reminder_start(db: Session | None, user: User, minute: int) -> tuple[boo
         )
     if minute % STEP_MINUTES != 0:
         return False, "Reminder start must be on a 30-minute boundary."
-    if minute > int(user.final_call_minute) - STEP_MINUTES:
+    current_fc = 1320 if user.final_call_minute is None else int(user.final_call_minute)
+    if minute > current_fc - STEP_MINUTES:
         return (
             False,
             f"Reminder start must be at least 30 minutes before final call "
-            f"({format_minute(int(user.final_call_minute))}).",
+            f"({format_minute(current_fc)}).",
         )
 
     user.reminder_start_minute = minute
@@ -195,11 +206,12 @@ def set_final_call_minute(db: Session | None, user: User, minute: int) -> tuple[
         )
     if minute % STEP_MINUTES != 0:
         return False, "Final call must be on a 30-minute boundary."
-    if minute < int(user.reminder_start_minute) + STEP_MINUTES:
+    current_start = 1080 if user.reminder_start_minute is None else int(user.reminder_start_minute)
+    if minute < current_start + STEP_MINUTES:
         return (
             False,
             f"Final call must be at least 30 minutes after reminder start "
-            f"({format_minute(int(user.reminder_start_minute))}).",
+            f"({format_minute(current_start)}).",
         )
 
     user.final_call_minute = minute
@@ -216,7 +228,8 @@ def toggle_contest_div(db: Session | None, user: User, token: str) -> tuple[bool
     if normalized not in ALLOWED_DIVS:
         return False, f"Unknown division '{token}'. Allowed: {', '.join(ALLOWED_DIVS)}."
 
-    current = set(parse_contest_divs(user.contest_divs))
+    raw_divs = "3,4" if user.contest_divs is None else user.contest_divs
+    current = set(parse_contest_divs(raw_divs))
     if normalized in current:
         if len(current) <= 1:
             return False, "At least one contest division must stay selected."
@@ -250,3 +263,97 @@ def set_contest_timing(
     if hour:
         parts.append("1 hour before")
     return True, f"Contest timing set to: {' & '.join(parts)}."
+
+
+def set_daily_target(db: Session | None, user: User, target: int) -> tuple[bool, str]:
+    """Set daily problem count target between 1 and 10."""
+    if not _is_strict_int(target) or target < DAILY_TARGET_MIN or target > DAILY_TARGET_MAX:
+        return False, f"Daily target must be between {DAILY_TARGET_MIN} and {DAILY_TARGET_MAX}."
+    user.daily_target = target
+    _commit(db)
+    return True, f"Daily target set to {target}."
+
+
+def set_min_rating(db: Session | None, user: User, rating: int) -> tuple[bool, str]:
+    """Set minimum Codeforces rating (0 = no minimum, or 800..3500)."""
+    if not _is_strict_int(rating):
+        return False, "Minimum rating must be an integer."
+    if rating != 0 and (rating < MIN_RATING_MIN or rating > MIN_RATING_MAX):
+        return False, f"Minimum rating must be 0 (no minimum) or between {MIN_RATING_MIN} and {MIN_RATING_MAX}."
+    user.min_rating = rating
+    _commit(db)
+    if rating == 0:
+        return True, "Minimum rating disabled (0)."
+    return True, f"Minimum rating set to {rating}."
+
+
+def set_count_repeats(db: Session | None, user: User, enabled: bool) -> tuple[bool, str]:
+    """Enable or disable counting previously solved problems toward daily targets."""
+    return _set_bool_field(db, user, "count_repeats", enabled, "Count repeats")
+
+
+def set_count_attempts(db: Session | None, user: User, enabled: bool) -> tuple[bool, str]:
+    """Enable or disable counting non-OK submission attempts toward daily targets."""
+    return _set_bool_field(db, user, "count_attempts", enabled, "Count attempts")
+
+
+def set_buddy_chat_id(
+    db: Session | None, user: User, buddy_chat_id: int | None
+) -> tuple[bool, str]:
+    """Set or clear a user's accountability buddy chat ID."""
+    if buddy_chat_id is None:
+        user.buddy_chat_id = None
+        _commit(db)
+        return True, "Buddy notifications turned off."
+    if not _is_strict_int(buddy_chat_id) or buddy_chat_id == 0:
+        return False, "Buddy chat ID cannot be 0."
+    if buddy_chat_id == user.telegram_chat_id:
+        return False, "You cannot set yourself as your own buddy."
+    user.buddy_chat_id = buddy_chat_id
+    _commit(db)
+    return True, f"Buddy chat ID set to {buddy_chat_id}."
+
+
+def _buddy_hmac_key() -> bytes:
+    """Return signing key for buddy invites (WEBHOOK_SECRET fallback to bot token)."""
+    secret = settings.webhook_secret or settings.telegram_bot_token
+    return secret.encode("utf-8")
+
+
+def make_buddy_token(inviter_chat_id: int) -> str:
+    """Build signed '<inviter_chat_id>_<sig10>' buddy invite payload (<= 64 chars)."""
+    if not _is_strict_int(inviter_chat_id) or inviter_chat_id == 0:
+        raise ValueError("Invalid inviter_chat_id for buddy invite.")
+    msg = str(inviter_chat_id).encode("utf-8")
+    sig = hmac.new(_buddy_hmac_key(), msg, hashlib.sha256).hexdigest()[:10]
+    payload = f"{inviter_chat_id}_{sig}"
+    if not _BUDDY_TOKEN_RE.fullmatch(payload):
+        raise ValueError("Generated buddy payload exceeded format constraints.")
+    return payload
+
+
+def verify_buddy_token(raw_token: str) -> int | None:
+    """Verify signed buddy invite token/payload in constant time, returning inviter_chat_id or None."""
+    if not isinstance(raw_token, str):
+        return None
+    payload = raw_token.strip()
+    if payload.startswith("buddy_"):
+        payload = payload[len("buddy_") :]
+    if not _BUDDY_TOKEN_RE.fullmatch(payload):
+        return None
+    parts = payload.split("_")
+    if len(parts) != 2:
+        return None
+    chat_part, sig_part = parts
+    try:
+        inviter_chat_id = int(chat_part)
+    except ValueError:
+        return None
+    if inviter_chat_id == 0 or str(inviter_chat_id) != chat_part:
+        return None
+    expected_sig = hmac.new(
+        _buddy_hmac_key(), chat_part.encode("utf-8"), hashlib.sha256
+    ).hexdigest()[:10]
+    if not hmac.compare_digest(sig_part, expected_sig):
+        return None
+    return inviter_chat_id

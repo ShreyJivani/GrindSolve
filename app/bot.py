@@ -5,13 +5,19 @@ import logging
 
 import httpx
 from sqlalchemy import delete, func, select
-from telegram import Update
-from telegram.ext import Application, CommandHandler, ContextTypes
+from telegram import InlineKeyboardMarkup, Update
+from telegram.constants import ParseMode
+from telegram.ext import Application, CallbackQueryHandler, CommandHandler, ContextTypes
 from telegram.request import HTTPXRequest
 
 from app.cache import known_tags, recommend_problem
+from app.callbacks import (
+    _load_main_menu_for_user,
+    _recommend_screen_for_user,
+    handle_callback,
+)
 from app.codeforces import classify_contest, fetch_upcoming_contests, verify_handle
-from app.config import settings
+from app.config import PUBLIC_URL, settings
 from app.contests import format_duration
 from app.database import SessionLocal
 from app.leaderboard import get_leaderboard
@@ -19,12 +25,23 @@ from app.models import DailyLog, ProblemCache, SolvedProblem, User
 from app.poller import poll_user, seed_history
 from app.streak_backfill import backfill_streak
 from app.timeutils import today_ist
+from app.ui import (
+    build_buddy_request_screen,
+    build_settings_home,
+    build_unregistered_screen,
+)
 from app.user_settings import (
     describe_interval,
     format_contest_divs,
     format_minute,
     get_settings,
     parse_contest_divs,
+    set_buddy_chat_id,
+    set_count_attempts,
+    set_count_repeats,
+    set_daily_target,
+    set_min_rating,
+    verify_buddy_token,
 )
 
 logger = logging.getLogger(__name__)
@@ -35,35 +52,100 @@ logging.getLogger("httpcore").setLevel(logging.WARNING)
 
 def _handle_start_sync(chat_id: int) -> str:
     """Handle /start DB state and build the welcome reply."""
+    text, _, _ = _handle_start_ui_sync(chat_id, args=[])
+    return text
+
+
+def _handle_start_ui_sync(
+    chat_id: int, args: list[str]
+) -> tuple[str, InlineKeyboardMarkup | None, bool]:
+    """Handle /start (including buddy deep-links) and return (text, markup, is_html)."""
+    if len(args) == 1 and args[0].startswith("buddy_"):
+        inviter_chat_id = verify_buddy_token(args[0])
+        if inviter_chat_id is None:
+            return "❌ That buddy invite link is invalid or expired.", None, False
+        if inviter_chat_id == chat_id:
+            return (
+                "ℹ️ You can't accept your own buddy invite. Send this link to a friend instead!",
+                None,
+                False,
+            )
+        with SessionLocal() as db:
+            inviter = db.get(User, inviter_chat_id)
+            if inviter is None or not inviter.is_active or not inviter.cf_handle:
+                return "⚠️ That buddy invite is no longer valid.", None, False
+            text, markup = build_buddy_request_screen(inviter.cf_handle, inviter_chat_id)
+            return text, markup, True
+
     with SessionLocal() as db:
         user = db.get(User, chat_id)
-        if user is not None:
+        if user is not None and user.cf_handle:
             user.is_active = True
             db.commit()
-            return (
-                "👋 Welcome back! Your GrindSolve streak tracker is active again.\n\n"
-                "Commands:\n"
-                "/register <handle> — link or change your Codeforces handle\n"
-                "/streak — check today's progress and streak\n"
-                "/syncstreak — recalculate streak from your solved history\n"
-                "/recommend [tag] — get a recommended unsolved problem\n"
-                "/contests — upcoming Div. 3 & Div. 4 contests\n"
-                "/leaderboard — view the streak leaderboard\n"
-                "/settings — view or update your rules"
-            )
+            menu_text, menu_markup = _load_main_menu_for_user(db, user)
+            welcome = "👋 <b>Welcome back! Your GrindSolve streak tracker is active again.</b>\n\n"
+            return welcome + menu_text, menu_markup, True
 
     return (
         "👋 Welcome to GrindSolve!\n"
         "I track your daily Codeforces solves (IST) to keep your streak alive.\n"
-        "Link your handle, set your daily goal, and check progress anytime.\n\n"
+        "Link your handle, set your daily goal, and open /menu anytime.\n\n"
         "Commands:\n"
         "/register <handle> — link your Codeforces handle\n"
+        "/menu — open the interactive menu\n"
         "/streak — check today's progress and streak\n"
         "/syncstreak — recalculate streak from your solved history\n"
         "/recommend [tag] — get a recommended unsolved problem\n"
-        "/contests — upcoming Div. 3 & Div. 4 contests\n"
+        "/contests — upcoming contests for your divisions\n"
         "/leaderboard — view the streak leaderboard\n"
-        "/settings — view or update your rules"
+        "/settings — view or update your rules\n"
+        "/help — list all commands",
+        None,
+        False,
+    )
+
+
+def _handle_menu_sync(chat_id: int) -> tuple[str, InlineKeyboardMarkup]:
+    """Build the HTML main menu for a registered user or /register instructions."""
+    with SessionLocal() as db:
+        user = db.get(User, chat_id)
+        if user is None or not user.cf_handle:
+            return build_unregistered_screen()
+        return _load_main_menu_for_user(db, user)
+
+
+def _handle_settings_home_ui_sync(chat_id: int) -> tuple[str, InlineKeyboardMarkup]:
+    """Build the interactive Settings Home HTML screen or /register instructions."""
+    with SessionLocal() as db:
+        user = db.get(User, chat_id)
+        if user is None or not user.cf_handle:
+            return build_unregistered_screen()
+        return build_settings_home(user)
+
+
+def _handle_recommend_ui_sync(
+    chat_id: int, tag: str | None
+) -> tuple[str, InlineKeyboardMarkup]:
+    """Build interactive /recommend problem HTML screen or /register instructions."""
+    with SessionLocal() as db:
+        user = db.get(User, chat_id)
+        if user is None or not user.cf_handle:
+            return build_unregistered_screen()
+        return _recommend_screen_for_user(db, user, tag=tag)
+
+
+def _help_text() -> str:
+    return (
+        "🤖 GrindSolve Commands\n\n"
+        "/menu — open interactive menu & buttons\n"
+        "/register <handle> — link or change your Codeforces handle\n"
+        "/streak — check today's progress and streak\n"
+        "/syncstreak — recalculate streak from solved history\n"
+        "/recommend [tag] — get an unsolved problem recommendation\n"
+        "/contests [all] — upcoming contests\n"
+        "/leaderboard — view the streak leaderboard\n"
+        "/settings — open interactive settings (or pass subcommands)\n"
+        "/help — show this help message"
     )
 
 
@@ -228,55 +310,41 @@ def _handle_settings_sync(chat_id: int, args: list[str]) -> str:
                 val = int(raw_val)
             except ValueError:
                 return "❌ Target must be a whole number from 1 to 10."
-            if not (1 <= val <= 10):
-                return "❌ Target must be between 1 and 10."
-            user.daily_target = val
-            db.commit()
-            return f"✅ Daily target set to {val}."
+            ok, msg = set_daily_target(db, user, val)
+            return f"✅ {msg}" if ok else f"❌ {msg}"
 
         if subcmd == "minrating":
             try:
                 val = int(raw_val)
             except ValueError:
                 return "❌ Minimum rating must be 0 or a number from 800 to 3500."
-            if val != 0 and not (800 <= val <= 3500):
-                return "❌ Minimum rating must be 0 (no minimum) or between 800 and 3500."
-            user.min_rating = val
-            db.commit()
-            if val == 0:
-                return "✅ Minimum rating disabled (0)."
-            return f"✅ Minimum rating set to {val}."
+            ok, msg = set_min_rating(db, user, val)
+            return f"✅ {msg}" if ok else f"❌ {msg}"
 
         if subcmd == "buddy":
             if raw_val.lower() == "off":
-                user.buddy_chat_id = None
-                db.commit()
-                return "✅ Buddy notifications turned off."
+                ok, msg = set_buddy_chat_id(db, user, None)
+                return f"✅ {msg}" if ok else f"❌ {msg}"
             try:
                 val = int(raw_val)
             except ValueError:
                 return "❌ Buddy must be a numeric chat ID or 'off'."
-            if val == 0:
-                return "❌ Buddy chat ID cannot be 0."
-            user.buddy_chat_id = val
-            db.commit()
-            return f"✅ Buddy chat ID set to {val}."
+            ok, msg = set_buddy_chat_id(db, user, val)
+            return f"✅ {msg}" if ok else f"❌ {msg}"
 
         if subcmd == "repeats":
             choice = raw_val.lower()
             if choice not in ("on", "off"):
                 return "❌ Use '/settings repeats on' or '/settings repeats off'."
-            user.count_repeats = choice == "on"
-            db.commit()
-            return f"✅ Count repeats set to {choice}."
+            ok, msg = set_count_repeats(db, user, choice == "on")
+            return f"✅ Count repeats set to {choice}." if ok else f"❌ {msg}"
 
         if subcmd == "attempts":
             choice = raw_val.lower()
             if choice not in ("on", "off"):
                 return "❌ Use '/settings attempts on' or '/settings attempts off'."
-            user.count_attempts = choice == "on"
-            db.commit()
-            return f"✅ Count attempts set to {choice}."
+            ok, msg = set_count_attempts(db, user, choice == "on")
+            return f"✅ Count attempts set to {choice}." if ok else f"❌ {msg}"
 
         return "❌ Unknown setting. Send /settings to see valid options."
 
@@ -423,11 +491,41 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     if update.effective_chat is None or update.effective_message is None:
         return
     try:
-        reply = await asyncio.to_thread(_handle_start_sync, update.effective_chat.id)
-        await update.effective_message.reply_text(reply)
+        args = list(context.args or [])
+        text, markup, is_html = await asyncio.to_thread(
+            _handle_start_ui_sync, update.effective_chat.id, args
+        )
+        await update.effective_message.reply_text(
+            text,
+            reply_markup=markup,
+            parse_mode=ParseMode.HTML if is_html else None,
+            disable_web_page_preview=True,
+        )
     except Exception:
         logger.exception("Unhandled error in /start for chat_id=%s", update.effective_chat.id)
         await update.effective_message.reply_text("⚠️ Something went wrong, try again.")
+
+
+async def menu_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if update.effective_chat is None or update.effective_message is None:
+        return
+    try:
+        text, markup = await asyncio.to_thread(_handle_menu_sync, update.effective_chat.id)
+        await update.effective_message.reply_text(
+            text,
+            reply_markup=markup,
+            parse_mode=ParseMode.HTML,
+            disable_web_page_preview=True,
+        )
+    except Exception:
+        logger.exception("Unhandled error in /menu for chat_id=%s", update.effective_chat.id)
+        await update.effective_message.reply_text("⚠️ Something went wrong, try again.")
+
+
+async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if update.effective_message is None:
+        return
+    await update.effective_message.reply_text(_help_text())
 
 
 async def register_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -462,6 +560,16 @@ async def settings_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         return
     try:
         args = context.args or []
+        if not args:
+            text, markup = await asyncio.to_thread(
+                _handle_settings_home_ui_sync, update.effective_chat.id
+            )
+            await update.effective_message.reply_text(
+                text,
+                reply_markup=markup,
+                parse_mode=ParseMode.HTML,
+            )
+            return
         reply = await asyncio.to_thread(_handle_settings_sync, update.effective_chat.id, args)
         await update.effective_message.reply_text(reply)
     except Exception:
@@ -474,8 +582,15 @@ async def recommend_command(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         return
     try:
         tag = " ".join(context.args).strip() if context.args else None
-        reply = await asyncio.to_thread(_handle_recommend_sync, update.effective_chat.id, tag)
-        await update.effective_message.reply_text(reply)
+        text, markup = await asyncio.to_thread(
+            _handle_recommend_ui_sync, update.effective_chat.id, tag
+        )
+        await update.effective_message.reply_text(
+            text,
+            reply_markup=markup,
+            parse_mode=ParseMode.HTML,
+            disable_web_page_preview=True,
+        )
     except Exception:
         logger.exception("Unhandled error in /recommend for chat_id=%s", update.effective_chat.id)
         await update.effective_message.reply_text("⚠️ Something went wrong, try again.")
@@ -550,6 +665,8 @@ def build_application(force_ipv4: bool = False) -> Application:
 
     application = builder.build()
     application.add_handler(CommandHandler("start", start_command))
+    application.add_handler(CommandHandler("menu", menu_command))
+    application.add_handler(CommandHandler("help", help_command))
     application.add_handler(CommandHandler("register", register_command))
     application.add_handler(CommandHandler("streak", streak_command))
     application.add_handler(CommandHandler("syncstreak", syncstreak_command))
@@ -557,4 +674,5 @@ def build_application(force_ipv4: bool = False) -> Application:
     application.add_handler(CommandHandler("recommend", recommend_command))
     application.add_handler(CommandHandler("contests", contests_command))
     application.add_handler(CommandHandler("leaderboard", leaderboard_command))
+    application.add_handler(CallbackQueryHandler(handle_callback))
     return application

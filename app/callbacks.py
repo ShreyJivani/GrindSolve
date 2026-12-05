@@ -1,0 +1,489 @@
+"""Interactive inline-keyboard CallbackQuery router."""
+
+import asyncio
+from dataclasses import dataclass
+import html
+import logging
+import threading
+from typing import Any
+
+from sqlalchemy import select
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram.constants import ParseMode
+from telegram.error import BadRequest
+from telegram.ext import ContextTypes
+
+from app.cache import known_tags, recommend_problem, top_tags
+from app.config import PUBLIC_URL
+from app.database import SessionLocal
+from app.models import DailyLog, ProblemCache, User
+from app.telegram_send import send_message
+from app.timeutils import today_ist
+from app.ui import (
+    build_action_result,
+    build_buddy_invite_link_screen,
+    build_buddy_remove_confirm_screen,
+    build_buddy_screen,
+    build_contest_alerts_screen,
+    build_daily_goal_screen,
+    build_error_screen,
+    build_main_menu,
+    build_recommend_problem_screen,
+    build_recommend_tags_screen,
+    build_reminders_screen,
+    build_settings_home,
+    build_streak_rules_screen,
+    build_unregistered_screen,
+)
+from app.user_settings import (
+    make_buddy_token,
+    set_buddy_chat_id,
+    set_contest_alerts_enabled,
+    set_contest_timing,
+    set_count_attempts,
+    set_count_repeats,
+    set_daily_target,
+    set_final_call_enabled,
+    set_final_call_minute,
+    set_interval,
+    set_min_rating,
+    set_reminder_start,
+    set_reminders_enabled,
+    toggle_contest_div,
+)
+
+logger = logging.getLogger(__name__)
+
+_bot_username_lock = threading.Lock()
+_cached_bot_username: str | None = None
+
+
+@dataclass
+class CallbackOutcome:
+    """Result returned by synchronous callback processing for async Telegram rendering."""
+
+    text: str | None = None
+    markup: InlineKeyboardMarkup | None = None
+    alert: str | None = None
+    show_alert: bool = False
+    notify: tuple[int, str] | None = None
+    handled: bool = True
+
+
+def _load_main_menu_for_user(db: Any, user: User) -> tuple[str, InlineKeyboardMarkup]:
+    today_log = db.scalar(
+        select(DailyLog).where(
+            DailyLog.telegram_chat_id == user.telegram_chat_id,
+            DailyLog.log_date == today_ist(),
+        )
+    )
+    solved_today = today_log.problems_solved_count if today_log is not None else 0
+    today_status = today_log.status if today_log is not None else "PENDING"
+    return build_main_menu(
+        user,
+        solved_today=solved_today,
+        today_status=today_status,
+        public_url=PUBLIC_URL,
+    )
+
+
+def _recommend_screen_for_user(
+    db: Any, user: User, tag: str | None
+) -> tuple[str, InlineKeyboardMarkup]:
+    has_cache = db.scalar(select(ProblemCache.problem_key).limit(1)) is not None
+    if not has_cache:
+        return build_action_result(
+            "⏳ The problem list is still being prepared. Please try again in about 10 minutes."
+        )
+
+    cleaned_tag = tag.strip() if tag and tag.strip() else None
+    canonical_tag = cleaned_tag
+    if cleaned_tag is not None:
+        all_tags = known_tags(db)
+        matched = next((t for t in all_tags if t.lower() == cleaned_tag.lower()), None)
+        if matched is None:
+            return build_action_result(
+                f"❌ '{cleaned_tag}' isn't a known tag.",
+                extra_rows=[[InlineKeyboardButton("🏷 Pick a tag", callback_data="rec:tag")]],
+            )
+        canonical_tag = matched
+
+    problem = recommend_problem(db, user, tag=canonical_tag)
+    if problem is None:
+        return build_action_result(
+            "😅 No matching unsolved problem found right now. Try a different tag or lower your min rating in Settings.",
+            extra_rows=[[InlineKeyboardButton("🏷 Pick a tag", callback_data="rec:tag")]],
+        )
+
+    return build_recommend_problem_screen(problem, active_tag=canonical_tag)
+
+
+def _handle_buddy_response(
+    db: Any,
+    opener_chat_id: int,
+    opener_first_name: str,
+    data: str,
+) -> CallbackOutcome:
+    if data == "bud:no":
+        return CallbackOutcome(
+            text="❌ Buddy invite declined.",
+            markup=InlineKeyboardMarkup([]),
+        )
+
+    if data.startswith("bud:ok:"):
+        raw_id = data[len("bud:ok:") :]
+        try:
+            inviter_chat_id = int(raw_id)
+        except ValueError:
+            return CallbackOutcome(alert="Invalid invite request.", show_alert=True, handled=False)
+
+        if inviter_chat_id == opener_chat_id:
+            return CallbackOutcome(
+                alert="You cannot be your own accountability buddy.",
+                show_alert=True,
+            )
+
+        inviter = db.get(User, inviter_chat_id)
+        if inviter is None or not inviter.is_active or not inviter.cf_handle:
+            return CallbackOutcome(
+                text="⚠️ This buddy invite is no longer valid.",
+                markup=InlineKeyboardMarkup([]),
+            )
+
+        ok, msg = set_buddy_chat_id(db, inviter, opener_chat_id)
+        if not ok:
+            return CallbackOutcome(alert=msg, show_alert=True)
+
+        inviter_safe = html.escape(inviter.cf_handle)
+        clean_name = opener_first_name.strip() or "Your friend"
+        return CallbackOutcome(
+            text=(
+                f"✅ You are now <b>{inviter_safe}</b>'s accountability buddy!\n"
+                "You'll receive a message if they miss a daily Codeforces goal."
+            ),
+            markup=InlineKeyboardMarkup([]),
+            notify=(inviter_chat_id, f"{clean_name} is now your accountability buddy ✅"),
+        )
+
+    return CallbackOutcome(alert="Unknown action.", show_alert=True, handled=False)
+
+
+def _process_callback_sync(
+    chat_id: int,
+    from_user_id: int,
+    opener_first_name: str,
+    data: str,
+) -> CallbackOutcome:
+    """Validate callback ownership, apply mutations via user_settings, and build next screen."""
+    if chat_id != from_user_id:
+        return CallbackOutcome(
+            alert="This menu only responds to its chat owner.",
+            show_alert=True,
+        )
+
+    if not data:
+        return CallbackOutcome(alert="Unknown action.", show_alert=True, handled=False)
+
+    if data == "bud:no" or data.startswith("bud:ok:"):
+        with SessionLocal() as db:
+            return _handle_buddy_response(db, chat_id, opener_first_name, data)
+
+    with SessionLocal() as db:
+        user = db.get(User, chat_id)
+        if user is None or not user.cf_handle:
+            text, markup = build_unregistered_screen()
+            return CallbackOutcome(text=text, markup=markup)
+
+        # --- Navigation & Home / Menu actions ---
+        if data == "m:home":
+            text, markup = _load_main_menu_for_user(db, user)
+            return CallbackOutcome(text=text, markup=markup)
+
+        if data == "s:home":
+            text, markup = build_settings_home(user)
+            return CallbackOutcome(text=text, markup=markup)
+
+        if data in ("rem:noop", "goal:noop"):
+            return CallbackOutcome()
+
+        if data in ("m:streak", "m:lb", "m:contests", "m:sync"):
+            # Lazy import keeps app.bot <-> app.callbacks acyclic and reuses command logic/mocks.
+            import app.bot as bot
+
+            if data == "m:streak":
+                plain = bot._handle_streak_sync(chat_id)
+            elif data == "m:lb":
+                plain = bot._handle_leaderboard_sync(chat_id)
+            elif data == "m:contests":
+                plain = bot._handle_contests_sync(chat_id, show_all=False)
+            else:
+                plain = bot._handle_syncstreak_sync(chat_id)
+            text, markup = build_action_result(plain, back_callback="m:home", back_label="⬅ Menu")
+            return CallbackOutcome(text=text, markup=markup)
+
+        # --- Recommend ---
+        if data in ("m:rec", "rec:more"):
+            text, markup = _recommend_screen_for_user(db, user, tag=None)
+            return CallbackOutcome(text=text, markup=markup)
+
+        if data.startswith("rec:more:"):
+            tag = data[len("rec:more:") :]
+            text, markup = _recommend_screen_for_user(db, user, tag=tag)
+            return CallbackOutcome(text=text, markup=markup)
+
+        if data == "rec:tag":
+            text, markup = build_recommend_tags_screen(top_tags(db, limit=25))
+            return CallbackOutcome(text=text, markup=markup)
+
+        if data.startswith("rec:tag:"):
+            tag = data[len("rec:tag:") :]
+            text, markup = _recommend_screen_for_user(db, user, tag=tag)
+            return CallbackOutcome(text=text, markup=markup)
+
+        # --- Reminders screen ---
+        if data == "rem:v":
+            text, markup = build_reminders_screen(user)
+            return CallbackOutcome(text=text, markup=markup)
+
+        if data in ("rem:tgl", "rem:st:+", "rem:st:-", "fin:tgl", "fin:t:+", "fin:t:-") or data.startswith("rem:int:"):
+            if data == "rem:tgl":
+                ok, msg = set_reminders_enabled(db, user, not user.reminders_enabled)
+            elif data == "rem:st:+":
+                ok, msg = set_reminder_start(db, user, int(user.reminder_start_minute) + 30)
+            elif data == "rem:st:-":
+                ok, msg = set_reminder_start(db, user, int(user.reminder_start_minute) - 30)
+            elif data == "fin:tgl":
+                ok, msg = set_final_call_enabled(db, user, not user.final_call_enabled)
+            elif data == "fin:t:+":
+                ok, msg = set_final_call_minute(db, user, int(user.final_call_minute) + 30)
+            elif data == "fin:t:-":
+                ok, msg = set_final_call_minute(db, user, int(user.final_call_minute) - 30)
+            else:
+                raw_mins = data[len("rem:int:") :]
+                try:
+                    mins = int(raw_mins)
+                except ValueError:
+                    return CallbackOutcome(alert="Unknown interval.", show_alert=True, handled=False)
+                ok, msg = set_interval(db, user, mins)
+
+            db.refresh(user)
+            text, markup = build_reminders_screen(user)
+            if not ok:
+                return CallbackOutcome(text=text, markup=markup, alert=msg, show_alert=True)
+            return CallbackOutcome(text=text, markup=markup)
+
+        # --- Daily goal screen ---
+        if data == "goal:v":
+            text, markup = build_daily_goal_screen(user)
+            return CallbackOutcome(text=text, markup=markup)
+
+        if data in ("goal:t:+", "goal:t:-", "goal:mr:+", "goal:mr:-") or data.startswith("goal:mr:"):
+            if data == "goal:t:+":
+                ok, msg = set_daily_target(db, user, int(user.daily_target) + 1)
+            elif data == "goal:t:-":
+                ok, msg = set_daily_target(db, user, int(user.daily_target) - 1)
+            elif data == "goal:mr:+":
+                next_rating = 800 if user.min_rating == 0 else int(user.min_rating) + 100
+                ok, msg = set_min_rating(db, user, next_rating)
+            elif data == "goal:mr:-":
+                prev_rating = 0 if user.min_rating == 800 else int(user.min_rating) - 100
+                ok, msg = set_min_rating(db, user, prev_rating)
+            else:
+                raw_mr = data[len("goal:mr:") :]
+                try:
+                    mr = int(raw_mr)
+                except ValueError:
+                    return CallbackOutcome(alert="Invalid rating.", show_alert=True, handled=False)
+                ok, msg = set_min_rating(db, user, mr)
+
+            db.refresh(user)
+            text, markup = build_daily_goal_screen(user)
+            if not ok:
+                return CallbackOutcome(text=text, markup=markup, alert=msg, show_alert=True)
+            return CallbackOutcome(text=text, markup=markup)
+
+        # --- Contest alerts screen ---
+        if data == "con:v":
+            text, markup = build_contest_alerts_screen(user)
+            return CallbackOutcome(text=text, markup=markup)
+
+        if data in ("con:tgl", "con:tm:day", "con:tm:hour") or data.startswith("con:div:"):
+            if data == "con:tgl":
+                ok, msg = set_contest_alerts_enabled(db, user, not user.contest_alerts_enabled)
+            elif data == "con:tm:day":
+                ok, msg = set_contest_timing(
+                    db, user, not user.contest_alert_day, bool(user.contest_alert_hour)
+                )
+            elif data == "con:tm:hour":
+                ok, msg = set_contest_timing(
+                    db, user, bool(user.contest_alert_day), not user.contest_alert_hour
+                )
+            else:
+                token = data[len("con:div:") :]
+                ok, msg = toggle_contest_div(db, user, token)
+
+            db.refresh(user)
+            text, markup = build_contest_alerts_screen(user)
+            if not ok:
+                return CallbackOutcome(text=text, markup=markup, alert=msg, show_alert=True)
+            return CallbackOutcome(text=text, markup=markup)
+
+        # --- Streak rules screen ---
+        if data == "rule:v":
+            text, markup = build_streak_rules_screen(user)
+            return CallbackOutcome(text=text, markup=markup)
+
+        if data in ("rule:rep", "rule:att"):
+            if data == "rule:rep":
+                ok, msg = set_count_repeats(db, user, not user.count_repeats)
+            else:
+                ok, msg = set_count_attempts(db, user, not user.count_attempts)
+            db.refresh(user)
+            text, markup = build_streak_rules_screen(user)
+            if not ok:
+                return CallbackOutcome(text=text, markup=markup, alert=msg, show_alert=True)
+            return CallbackOutcome(text=text, markup=markup)
+
+        # --- Buddy screen ---
+        if data == "bud:v":
+            text, markup = build_buddy_screen(user)
+            return CallbackOutcome(text=text, markup=markup)
+
+        if data == "bud:off":
+            text, markup = build_buddy_remove_confirm_screen(user.buddy_chat_id)
+            return CallbackOutcome(text=text, markup=markup)
+
+        if data == "bud:off:y":
+            ok, msg = set_buddy_chat_id(db, user, None)
+            db.refresh(user)
+            text, markup = build_buddy_screen(user)
+            if not ok:
+                return CallbackOutcome(text=text, markup=markup, alert=msg, show_alert=True)
+            return CallbackOutcome(text=text, markup=markup)
+
+    return CallbackOutcome(alert="Unknown action.", show_alert=True, handled=False)
+
+
+async def _get_bot_username(bot_client: Any) -> str:
+    """Fetch and cache the bot's Telegram username in memory."""
+    global _cached_bot_username
+    with _bot_username_lock:
+        if _cached_bot_username:
+            return _cached_bot_username
+
+    me = await bot_client.get_me()
+    username = (getattr(me, "username", None) or "").strip()
+    if not username:
+        raise RuntimeError("Bot username could not be resolved from get_me().")
+    with _bot_username_lock:
+        _cached_bot_username = username
+    return username
+
+
+def _prepare_buddy_invite_sync(chat_id: int) -> tuple[bool, str]:
+    """Verify chat_id is registered and generate signed buddy payload."""
+    with SessionLocal() as db:
+        user = db.get(User, chat_id)
+        if user is None or not user.cf_handle:
+            return False, ""
+        return True, make_buddy_token(chat_id)
+
+
+async def _render_to_query(query: Any, bot_client: Any, chat_id: int, text: str, markup: InlineKeyboardMarkup) -> None:
+    """Edit the existing message cleanly, ignoring no-op edits and falling back to send_message."""
+    try:
+        await query.edit_message_text(
+            text=text,
+            reply_markup=markup,
+            parse_mode=ParseMode.HTML,
+            disable_web_page_preview=True,
+        )
+    except BadRequest as exc:
+        if "message is not modified" in str(exc).lower():
+            return
+        await bot_client.send_message(
+            chat_id=chat_id,
+            text=text,
+            reply_markup=markup,
+            parse_mode=ParseMode.HTML,
+            disable_web_page_preview=True,
+        )
+
+
+async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Single CallbackQueryHandler entrypoint for all inline buttons."""
+    query = update.callback_query
+    if query is None:
+        return
+
+    answered = False
+
+    async def _safe_answer(text: str | None = None, show_alert: bool = False) -> None:
+        nonlocal answered
+        if answered:
+            return
+        answered = True
+        try:
+            if text is not None:
+                await query.answer(text=text, show_alert=show_alert)
+            else:
+                await query.answer()
+        except Exception:
+            pass
+
+    if query.from_user is None or query.message is None:
+        await _safe_answer()
+        return
+
+    chat_id = query.message.chat_id
+    from_user_id = query.from_user.id
+    first_name = query.from_user.first_name or "Your friend"
+    data = query.data or ""
+
+    try:
+        if data == "bud:inv":
+            if chat_id != from_user_id:
+                await _safe_answer("This menu only responds to its chat owner.", show_alert=True)
+                return
+            is_reg, payload = await asyncio.to_thread(_prepare_buddy_invite_sync, chat_id)
+            if not is_reg:
+                await _safe_answer()
+                text, markup = build_unregistered_screen()
+                await _render_to_query(query, context.bot, chat_id, text, markup)
+                return
+            username = await _get_bot_username(context.bot)
+            invite_url = f"https://t.me/{username}?start=buddy_{payload}"
+            text, markup = build_buddy_invite_link_screen(invite_url)
+            await _safe_answer()
+            await _render_to_query(query, context.bot, chat_id, text, markup)
+            return
+
+        outcome = await asyncio.to_thread(
+            _process_callback_sync,
+            chat_id,
+            from_user_id,
+            first_name,
+            data,
+        )
+
+        if outcome.alert is not None:
+            await _safe_answer(outcome.alert, show_alert=outcome.show_alert)
+        else:
+            await _safe_answer()
+
+        if outcome.text is not None and outcome.markup is not None:
+            await _render_to_query(query, context.bot, chat_id, outcome.text, outcome.markup)
+
+        if outcome.notify is not None:
+            inviter_chat_id, notify_text = outcome.notify
+            await asyncio.to_thread(send_message, inviter_chat_id, notify_text)
+    except Exception:
+        logger.exception(
+            "Unhandled error in callback handler for chat_id=%s data=%r", chat_id, data
+        )
+        await _safe_answer("Something went wrong, please try again.", show_alert=False)
+        err_text, err_markup = build_error_screen()
+        try:
+            await _render_to_query(query, context.bot, chat_id, err_text, err_markup)
+        except Exception:
+            pass

@@ -49,7 +49,11 @@ async def lifespan(fastapi_app: FastAPI) -> AsyncIterator[None]:
     if PUBLIC_URL and WEBHOOK_SECRET:
         webhook_url = f"{PUBLIC_URL}/webhook"
         try:
-            ok = await tg_app.bot.set_webhook(url=webhook_url, secret_token=WEBHOOK_SECRET)
+            ok = await tg_app.bot.set_webhook(
+                url=webhook_url,
+                secret_token=WEBHOOK_SECRET,
+                allowed_updates=["message", "callback_query"],
+            )
             if ok:
                 logger.info("Telegram webhook registered at %s", webhook_url)
             else:
