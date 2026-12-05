@@ -4,8 +4,9 @@ import html
 from typing import Any
 from urllib.parse import quote
 
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, ReplyKeyboardMarkup
 
+from app.messages import welcome_message
 from app.models import User
 from app.user_settings import (
     ALLOWED_DIVS,
@@ -33,6 +34,60 @@ CONTEST_DIV_CHIPS: dict[str, str] = {
     "other": "Other (Global, CodeTON...)",
 }
 
+PERSISTENT_BUTTON_LABELS: tuple[str, ...] = (
+    "📋 Menu",
+    "📊 Streak",
+    "💡 Recommend",
+    "🏆 Leaderboard",
+    "📅 Contests",
+    "⚙️ Settings",
+)
+
+BOTTOM_KEYBOARD = ReplyKeyboardMarkup(
+    [
+        ["📋 Menu", "📊 Streak"],
+        ["💡 Recommend", "🏆 Leaderboard"],
+        ["📅 Contests", "⚙️ Settings"],
+    ],
+    resize_keyboard=True,
+    is_persistent=True,
+    input_field_placeholder="Tap a button or type a command",
+)
+
+
+def build_reminder_reply_markup_dict() -> dict[str, Any]:
+    """Return plain JSON inline keyboard dict for telegram_send.send_message."""
+    return {
+        "inline_keyboard": [
+            [
+                {"text": "🔄 Check now", "callback_data": "chk:now"},
+                {"text": "💡 Give me a problem", "callback_data": "rec:more"},
+            ]
+        ]
+    }
+
+
+def build_reminder_markup() -> InlineKeyboardMarkup:
+    """Return PTB InlineKeyboardMarkup matching reminder quick-action buttons."""
+    return InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton("🔄 Check now", callback_data="chk:now"),
+                InlineKeyboardButton("💡 Give me a problem", callback_data="rec:more"),
+            ]
+        ]
+    )
+
+
+def build_welcome_new_screen() -> tuple[str, InlineKeyboardMarkup]:
+    """Build onboarding screen for new unregistered users with URL-less register guide button."""
+    return (
+        welcome_message(),
+        InlineKeyboardMarkup(
+            [[InlineKeyboardButton("📝 How to register", callback_data="start:reg")]]
+        ),
+    )
+
 
 def build_unregistered_screen() -> tuple[str, InlineKeyboardMarkup]:
     """Build prompt asking an unregistered user to run /register first."""
@@ -59,11 +114,13 @@ def build_action_result(
     back_callback: str = "m:home",
     back_label: str = "⬅ Menu",
     extra_rows: list[list[InlineKeyboardButton]] | None = None,
+    is_html: bool = False,
 ) -> tuple[str, InlineKeyboardMarkup]:
-    """Escape plain-text command output for HTML and attach navigation button(s)."""
+    """Render command output for HTML and attach navigation button(s)."""
     rows: list[list[InlineKeyboardButton]] = list(extra_rows or [])
     rows.append([InlineKeyboardButton(back_label, callback_data=back_callback)])
-    return html.escape(text), InlineKeyboardMarkup(rows)
+    rendered = text if is_html else html.escape(text)
+    return rendered, InlineKeyboardMarkup(rows)
 
 
 def build_main_menu(

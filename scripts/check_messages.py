@@ -77,7 +77,7 @@ def _main() -> int:
                 patch("app.tick.cache_needs_sync", return_value=False),
             ):
                 # 1. Failed send at 18:00 does NOT set last_reminded_at
-                def send_fail(chat_id, text):
+                def send_fail(chat_id, text, reply_markup=None):
                     sent.append((chat_id, text))
                     return "error"
 
@@ -97,7 +97,7 @@ def _main() -> int:
                 # 2. Reminder succeeds at 18:05 -> sets last_reminded_at, then skips at 18:30
                 sent.clear()
 
-                def send_ok(chat_id, text):
+                def send_ok(chat_id, text, reply_markup=None):
                     sent.append((chat_id, text))
                     return "ok"
 
@@ -180,7 +180,8 @@ def _main() -> int:
                         dry_run_messages=False,
                     )
                     assert s["completed_today"] == 1
-                    assert sent == [(TEST_CHAT_ID, "✅ Done for today! Streak: 3 🔥")]
+                    assert len(sent) == 1 and sent[0][0] == TEST_CHAT_ID
+                    assert "✅" in sent[0][1] and "3" in sent[0][1] and "🔥" in sent[0][1]
 
                     # Next tick does not re-send COMPLETED
                     s = run_tick(
@@ -222,7 +223,7 @@ def _main() -> int:
                 db.execute(delete(DailyLog).where(DailyLog.telegram_chat_id == TEST_CHAT_ID, DailyLog.log_date == day2))
                 db.commit()
 
-                def send_buddy_forbidden(chat_id, text):
+                def send_buddy_forbidden(chat_id, text, reply_markup=None):
                     sent.append((chat_id, text))
                     return "forbidden" if chat_id == BUDDY_CHAT_ID else "ok"
 
@@ -252,7 +253,7 @@ def _main() -> int:
                 db.add(fail_user)
                 db.commit()
 
-                def send_explode_on_fail_user(chat_id, text):
+                def send_explode_on_fail_user(chat_id, text, reply_markup=None):
                     if chat_id == FAIL_USER_CHAT_ID:
                         raise RuntimeError("simulated crash")
                     sent.append((chat_id, text))
@@ -275,7 +276,7 @@ def _main() -> int:
 
                 # 8. User 403 sets is_active=False and later ticks skip them
                 sent.clear()
-                def send_user_forbidden(chat_id, text):
+                def send_user_forbidden(chat_id, text, reply_markup=None):
                     sent.append((chat_id, text))
                     return "forbidden"
 
@@ -341,7 +342,8 @@ def _main() -> int:
                 ):
                     s = run_tick(db, now_ist=datetime(2026, 12, 12, 22, 35, tzinfo=IST), dry_run_messages=False)
                 assert s["completed_today"] == 1
-                assert sent == [(TEST_CHAT_ID, "✅ Done for today! Streak: 3 🔥")], sent
+                assert len(sent) == 1 and sent[0][0] == TEST_CHAT_ID
+                assert "✅" in sent[0][1] and "3" in sent[0][1] and "🔥" in sent[0][1], sent
 
                 # MISSED + buddy alert still fire on rollover when reminders_enabled=False
                 sent.clear()

@@ -1,6 +1,7 @@
 """Per-user upcoming Codeforces contest alerts and formatting."""
 
 from datetime import datetime, timedelta
+import html
 import logging
 from typing import Any
 
@@ -105,20 +106,21 @@ def format_contest_message(
             starts_in = f"starts in about 1 hour {rem} minute{'s' if rem != 1 else ''}"
 
     opening = (
-        "⏰ Contest starting soon!"
+        "⏰ <b>Contest starting soon!</b>"
         if kind == "hour"
-        else "📅 Upcoming Codeforces contest!"
+        else "📅 <b>Upcoming Codeforces contest!</b>"
     )
     start_str = start_ist.strftime("%a, %d %b, %I:%M %p IST")
     dur_str = format_duration(int(contest.get("duration_minutes") or 0))
     link = f"https://codeforces.com/contest/{contest['id']}"
+    safe_name = html.escape(str(contest["name"]))
 
     return (
         f"{opening}\n"
-        f"🏆 {contest['name']}\n"
+        f"🏆 {safe_name}\n"
         f"🕒 {start_str} ({starts_in})\n"
         f"⏳ Duration: {dur_str}\n"
-        f"🔗 {link}"
+        f"🔗 {html.escape(link)}"
     )
 
 

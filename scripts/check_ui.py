@@ -156,6 +156,7 @@ def _check_pure_screens_and_escaping() -> list[str]:
     screens.extend(
         [
             ui.build_unregistered_screen(),
+            ui.build_welcome_new_screen(),
             ui.build_error_screen(),
             ui.build_action_result("Streak <3> & test"),
             ui.build_buddy_invite_link_screen("https://t.me/GrindSolveTestBot?start=buddy_123_abc"),
@@ -455,11 +456,11 @@ async def _run_async_checks(all_cbs: list[str]) -> None:
             (bot.settings_command, USER_A, ["target", "4"], "Daily target set to 4"),
             (bot.recommend_command, USER_A, [], "RouteProb"),
             (bot.start_command, USER_A, [], "Welcome back"),
-            (bot.start_command, USER_UNREG, [], "/menu"),
+            (bot.start_command, USER_UNREG, [], "Quick 3-step setup"),
         ):
             cu, cm = _make_cmd_update(cid)
             await cmd_fn(cu, SimpleNamespace(bot=fake_bot, args=cmd_args))
-            assert expected in cm.reply_text.await_args.args[0], (cmd_fn.__name__, cm.reply_text.await_args)
+            assert expected in cm.reply_text.await_args_list[0].args[0], (cmd_fn.__name__, cm.reply_text.await_args_list)
 
         # 10) Error fallback logs, calls answer(), and renders Back button
         with patch("app.callbacks._process_callback_sync", side_effect=RuntimeError("boom")):
@@ -477,6 +478,10 @@ async def _run_async_checks(all_cbs: list[str]) -> None:
     fake_app_tg.shutdown = AsyncMock()
     fake_app_tg.bot = MagicMock()
     fake_app_tg.bot.set_webhook = AsyncMock(return_value=True)
+    fake_app_tg.bot.set_my_commands = AsyncMock(return_value=True)
+    fake_app_tg.bot.set_chat_menu_button = AsyncMock(return_value=True)
+    fake_app_tg.bot.set_my_short_description = AsyncMock(return_value=True)
+    fake_app_tg.bot.set_my_description = AsyncMock(return_value=True)
 
     with (
         patch("app.main.init_db"),

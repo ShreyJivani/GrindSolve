@@ -1,7 +1,7 @@
 """Synchronous Telegram Bot API sendMessage helper."""
 
 import logging
-from typing import Literal
+from typing import Any, Literal
 
 import requests
 
@@ -12,13 +12,24 @@ logger = logging.getLogger(__name__)
 TELEGRAM_SEND_TIMEOUT_SECONDS = 10
 
 
-def send_message(chat_id: int, text: str) -> Literal["ok", "forbidden", "error"]:
+def send_message(
+    chat_id: int,
+    text: str,
+    reply_markup: dict[str, Any] | None = None,
+    parse_mode: str | None = "HTML",
+) -> Literal["ok", "forbidden", "error"]:
     """Send a Telegram message via HTTP POST without raising or leaking the bot token."""
     url = f"https://api.telegram.org/bot{settings.telegram_bot_token}/sendMessage"
+    payload: dict[str, Any] = {"chat_id": chat_id, "text": text}
+    if parse_mode:
+        payload["parse_mode"] = parse_mode
+    if reply_markup is not None:
+        payload["reply_markup"] = reply_markup
+
     try:
         resp = requests.post(
             url,
-            json={"chat_id": chat_id, "text": text},
+            json=payload,
             timeout=TELEGRAM_SEND_TIMEOUT_SECONDS,
         )
     except requests.RequestException as exc:

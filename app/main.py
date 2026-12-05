@@ -14,7 +14,7 @@ from typing import Any
 from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from telegram import Update
+from telegram import BotCommand, MenuButtonCommands, Update
 
 from app.bot import build_application
 from app.config import PUBLIC_URL, TICK_SECRET, WEBHOOK_SECRET, settings  # noqa: F401
@@ -45,6 +45,46 @@ async def lifespan(fastapi_app: FastAPI) -> AsyncIterator[None]:
 
     await tg_app.initialize()
     await tg_app.start()
+
+    if settings.telegram_bot_token and getattr(tg_app, "bot", None) is not None:
+        commands = [
+            BotCommand("menu", "Open the main menu"),
+            BotCommand("streak", "Today's progress and streak"),
+            BotCommand("recommend", "Get a problem to solve"),
+            BotCommand("contests", "Upcoming contests"),
+            BotCommand("leaderboard", "Streak ranking"),
+            BotCommand("settings", "Reminders, goals, contests, buddy"),
+            BotCommand("syncstreak", "Recalculate my streak from history"),
+            BotCommand("help", "How the bot works"),
+            BotCommand("start", "Welcome and quick setup"),
+        ]
+        try:
+            await tg_app.bot.set_my_commands(commands)
+        except Exception as exc:
+            logger.warning("Failed to set Telegram bot commands (%s)", type(exc).__name__)
+
+        try:
+            await tg_app.bot.set_chat_menu_button(menu_button=MenuButtonCommands())
+        except Exception as exc:
+            logger.warning("Failed to set Telegram chat menu button (%s)", type(exc).__name__)
+
+        try:
+            await tg_app.bot.set_my_short_description(
+                short_description="Daily Codeforces streak tracker with reminders, buddy alerts and stats."
+            )
+        except Exception as exc:
+            logger.warning("Failed to set Telegram short description (%s)", type(exc).__name__)
+
+        try:
+            await tg_app.bot.set_my_description(
+                description=(
+                    "GrindSolve keeps your Codeforces streak alive: it checks your solves automatically, "
+                    "reminds you before the day ends, alerts your buddy if you miss, recommends problems "
+                    "and shows your stats. Send /start to begin."
+                )
+            )
+        except Exception as exc:
+            logger.warning("Failed to set Telegram description (%s)", type(exc).__name__)
 
     if PUBLIC_URL and WEBHOOK_SECRET:
         webhook_url = f"{PUBLIC_URL}/webhook"

@@ -1,13 +1,22 @@
 """Telegram bot command handlers and Application builder."""
 
 import asyncio
+from datetime import timedelta
+import html
 import logging
 
 import httpx
 from sqlalchemy import delete, func, select
-from telegram import InlineKeyboardMarkup, Update
+from telegram import InlineKeyboardMarkup, ReplyKeyboardRemove, Update
 from telegram.constants import ParseMode
-from telegram.ext import Application, CallbackQueryHandler, CommandHandler, ContextTypes
+from telegram.ext import (
+    Application,
+    CallbackQueryHandler,
+    CommandHandler,
+    ContextTypes,
+    MessageHandler,
+    filters,
+)
 from telegram.request import HTTPXRequest
 
 from app.cache import known_tags, recommend_problem
@@ -21,14 +30,22 @@ from app.config import PUBLIC_URL, settings
 from app.contests import format_duration
 from app.database import SessionLocal
 from app.leaderboard import get_leaderboard
+from app.messages import (
+    completion_milestone_for_user,
+    help_message,
+    streak_message,
+)
 from app.models import DailyLog, ProblemCache, SolvedProblem, User
 from app.poller import poll_user, seed_history
 from app.streak_backfill import backfill_streak
-from app.timeutils import today_ist
+from app.timeutils import now_ist as current_now_ist, today_ist
 from app.ui import (
+    BOTTOM_KEYBOARD,
+    PERSISTENT_BUTTON_LABELS,
     build_buddy_request_screen,
     build_settings_home,
     build_unregistered_screen,
+    build_welcome_new_screen,
 )
 from app.user_settings import (
     describe_interval,
@@ -52,30 +69,31 @@ logging.getLogger("httpcore").setLevel(logging.WARNING)
 
 def _handle_start_sync(chat_id: int) -> str:
     """Handle /start DB state and build the welcome reply."""
-    text, _, _ = _handle_start_ui_sync(chat_id, args=[])
+    text, _, _, _ = _handle_start_ui_sync(chat_id, args=[])
     return text
 
 
 def _handle_start_ui_sync(
     chat_id: int, args: list[str]
-) -> tuple[str, InlineKeyboardMarkup | None, bool]:
-    """Handle /start (including buddy deep-links) and return (text, markup, is_html)."""
+) -> tuple[str, InlineKeyboardMarkup | None, bool, bool]:
+    """Handle /start (including buddy deep-links) and return (text, markup, is_html, send_bottom_kb)."""
     if len(args) == 1 and args[0].startswith("buddy_"):
         inviter_chat_id = verify_buddy_token(args[0])
         if inviter_chat_id is None:
-            return "❌ That buddy invite link is invalid or expired.", None, False
+            return "❌ That buddy invite link is invalid or expired.", None, True, False
         if inviter_chat_id == chat_id:
             return (
                 "ℹ️ You can't accept your own buddy invite. Send this link to a friend instead!",
                 None,
+                True,
                 False,
             )
         with SessionLocal() as db:
             inviter = db.get(User, inviter_chat_id)
             if inviter is None or not inviter.is_active or not inviter.cf_handle:
-                return "⚠️ That buddy invite is no longer valid.", None, False
+                return "⚠️ That buddy invite is no longer valid.", None, True, False
             text, markup = build_buddy_request_screen(inviter.cf_handle, inviter_chat_id)
-            return text, markup, True
+            return text, markup, True, False
 
     with SessionLocal() as db:
         user = db.get(User, chat_id)
@@ -84,25 +102,10 @@ def _handle_start_ui_sync(
             db.commit()
             menu_text, menu_markup = _load_main_menu_for_user(db, user)
             welcome = "👋 <b>Welcome back! Your GrindSolve streak tracker is active again.</b>\n\n"
-            return welcome + menu_text, menu_markup, True
+            return welcome + menu_text, menu_markup, True, True
 
-    return (
-        "👋 Welcome to GrindSolve!\n"
-        "I track your daily Codeforces solves (IST) to keep your streak alive.\n"
-        "Link your handle, set your daily goal, and open /menu anytime.\n\n"
-        "Commands:\n"
-        "/register <handle> — link your Codeforces handle\n"
-        "/menu — open the interactive menu\n"
-        "/streak — check today's progress and streak\n"
-        "/syncstreak — recalculate streak from your solved history\n"
-        "/recommend [tag] — get a recommended unsolved problem\n"
-        "/contests — upcoming contests for your divisions\n"
-        "/leaderboard — view the streak leaderboard\n"
-        "/settings — view or update your rules\n"
-        "/help — list all commands",
-        None,
-        False,
-    )
+    text, markup = build_welcome_new_screen()
+    return text, markup, True, False
 
 
 def _handle_menu_sync(chat_id: int) -> tuple[str, InlineKeyboardMarkup]:
@@ -135,30 +138,24 @@ def _handle_recommend_ui_sync(
 
 
 def _help_text() -> str:
-    return (
-        "🤖 GrindSolve Commands\n\n"
-        "/menu — open interactive menu & buttons\n"
-        "/register <handle> — link or change your Codeforces handle\n"
-        "/streak — check today's progress and streak\n"
-        "/syncstreak — recalculate streak from solved history\n"
-        "/recommend [tag] — get an unsolved problem recommendation\n"
-        "/contests [all] — upcoming contests\n"
-        "/leaderboard — view the streak leaderboard\n"
-        "/settings — open interactive settings (or pass subcommands)\n"
-        "/help — show this help message"
-    )
+    return help_message()
 
 
-def _handle_register_sync(chat_id: int, handle: str) -> str:
-    """Validate handle with Codeforces, register/update user, and seed solve history."""
+def _handle_register_ui_sync(chat_id: int, handle: str) -> tuple[str, bool]:
+    """Validate handle with Codeforces, register/update user, seed solves; return (html, is_new_user)."""
+    safe_handle = html.escape(handle)
     with SessionLocal() as db:
         existing_user = db.get(User, chat_id)
+        was_unregistered = existing_user is None or not existing_user.cf_handle
         if (
             existing_user is not None
             and existing_user.cf_handle
             and existing_user.cf_handle.lower() == handle.lower()
         ):
-            return f"✅ You're already registered with handle {existing_user.cf_handle}."
+            return (
+                f"✅ You're already registered with handle <b>{html.escape(existing_user.cf_handle)}</b>.",
+                False,
+            )
 
         other_owner = db.scalar(
             select(User).where(
@@ -167,17 +164,18 @@ def _handle_register_sync(chat_id: int, handle: str) -> str:
             )
         )
         if other_owner is not None:
-            return f"⚠️ Handle '{handle}' is already linked to another chat."
+            return f"⚠️ Handle '{safe_handle}' is already linked to another chat.", False
 
     # Check Codeforces before touching the database.
     status = verify_handle(handle)
     if status == "not_found":
-        return f"❌ Codeforces handle '{handle}' does not exist."
+        return f"❌ Codeforces handle '{safe_handle}' does not exist.", False
     if status == "error":
-        return "⚠️ Codeforces isn't responding right now. Please try again in a minute."
+        return "⚠️ Codeforces isn't responding right now. Please try again in a minute.", False
 
     with SessionLocal() as db:
         user = db.get(User, chat_id)
+        was_unregistered = user is None or not user.cf_handle
         if user is None:
             user = User(
                 telegram_chat_id=chat_id,
@@ -198,7 +196,10 @@ def _handle_register_sync(chat_id: int, handle: str) -> str:
 
         if not seed_history(db, user):
             db.rollback()
-            return "⚠️ Couldn't load your Codeforces history right now. Please try /register again in a minute."
+            return (
+                "⚠️ Couldn't load your Codeforces history right now. Please try /register again in a minute.",
+                False,
+            )
 
         loaded_count = (
             db.scalar(
@@ -209,39 +210,76 @@ def _handle_register_sync(chat_id: int, handle: str) -> str:
             or 0
         )
         backfill = backfill_streak(db, user)
+        db.commit()
         return (
-            f"✅ Registered as {handle}! Loaded {loaded_count} solved problems. "
-            f"Your streak so far: {backfill['current_streak']} days 🔥"
+            f"✅ <b>Registered as {safe_handle}!</b>\n"
+            f"Loaded {loaded_count} solved problems.\n"
+            f"Your streak so far: <b>{backfill['current_streak']}</b> days 🔥",
+            was_unregistered,
         )
 
 
-def _handle_streak_sync(chat_id: int) -> str:
-    """Poll Codeforces live for this user and return today's streak summary."""
+def _handle_register_sync(chat_id: int, handle: str) -> str:
+    """Validate handle with Codeforces, register/update user, and seed solve history."""
+    text, _ = _handle_register_ui_sync(chat_id, handle)
+    return text
+
+
+def _handle_streak_with_milestone_sync(chat_id: int) -> tuple[str, str | None]:
+    """Poll Codeforces live and build formatted streak HTML plus milestone text only at completion."""
     with SessionLocal() as db:
         user = db.get(User, chat_id)
         if user is None or not user.cf_handle:
-            return "ℹ️ You aren't registered yet. Use /register <handle> first."
+            return build_unregistered_screen()[0], None
 
         poll_result = poll_user(db, user)
         db.refresh(user)
 
-        today_log = db.scalar(
-            select(DailyLog).where(
+        now_ist = current_now_ist()
+        today = now_ist.date()
+        start_day = today - timedelta(days=6)
+        rows = db.execute(
+            select(DailyLog.log_date, DailyLog.status, DailyLog.problems_solved_count).where(
                 DailyLog.telegram_chat_id == chat_id,
-                DailyLog.log_date == today_ist(),
+                DailyLog.log_date >= start_day,
+                DailyLog.log_date <= today,
             )
-        )
-        today_status = today_log.status if today_log is not None else "PENDING"
-        solved_today = today_log.problems_solved_count if today_log is not None else 0
+        ).all()
+        by_day = {d: (st, cnt) for d, st, cnt in rows}
+        week_statuses = [
+            by_day.get(start_day + timedelta(days=offset), (None, 0))[0]
+            for offset in range(7)
+        ]
+        today_status, solved_today = by_day.get(today, ("PENDING", 0))
 
-        reply = (
-            f"🔥 Current streak: {user.current_streak}\n"
-            f"🏆 Longest streak: {user.longest_streak}\n"
-            f"📅 Today ({today_status}): solved {solved_today} of {user.daily_target}"
+        warning = (
+            "Codeforces couldn't be checked right now; numbers may be slightly behind."
+            if poll_result in ("skipped", "error")
+            else None
         )
-        if poll_result in ("skipped", "error"):
-            reply += "\n⚠️ Codeforces couldn't be checked right now; numbers may be slightly behind."
-        return reply
+        reply = streak_message(
+            user.cf_handle,
+            user.current_streak,
+            user.longest_streak,
+            solved_today,
+            user.daily_target,
+            today_status,
+            week_statuses,
+            now_ist,
+            warning=warning,
+        )
+        milestone_text = (
+            completion_milestone_for_user(user.current_streak, user.cf_handle)
+            if poll_result == "completed"
+            else None
+        )
+        return reply, milestone_text
+
+
+def _handle_streak_sync(chat_id: int) -> str:
+    """Poll Codeforces live for this user and return formatted today's streak summary."""
+    reply, _ = _handle_streak_with_milestone_sync(chat_id)
+    return reply
 
 
 def _format_settings(user: User) -> str:
@@ -396,7 +434,7 @@ def _handle_contests_sync(chat_id: int | None = None, show_all: bool = False) ->
         filtered = contests
         if not filtered:
             return "📅 There are no upcoming Codeforces contests listed right now."
-        lines = ["🏆 Upcoming Codeforces contests (all):"]
+        lines = ["<b>🏆 Upcoming Codeforces contests (all):</b>"]
     else:
         user_divs = ["3", "4"]
         if chat_id is not None:
@@ -413,32 +451,34 @@ def _handle_contests_sync(chat_id: int | None = None, show_all: bool = False) ->
             for c in contests
             if (c.get("divs") or classify_contest(str(c.get("name") or ""))) & wanted
         ]
-        divs_label = format_contest_divs(user_divs)
+        divs_label = html.escape(format_contest_divs(user_divs))
         if not filtered:
             return (
                 f"📅 There are no upcoming {divs_label} contests listed right now.\n"
                 "Use /contests all to see all upcoming contests."
             )
-        lines = [f"🏆 Upcoming {divs_label} contests:"]
+        lines = [f"<b>🏆 Upcoming {divs_label} contests:</b>"]
 
     for c in filtered[:5]:
         start_str = c["start"].strftime("%a, %d %b, %I:%M %p IST")
         dur_str = format_duration(int(c.get("duration_minutes") or 0))
         link = f"https://codeforces.com/contest/{c['id']}"
-        lines.append(f"\n• {c['name']}\n  🕒 {start_str} ({dur_str})\n  🔗 {link}")
+        safe_name = html.escape(str(c["name"]))
+        lines.append(f"\n• {safe_name}\n  🕒 {start_str} ({dur_str})\n  🔗 {html.escape(link)}")
     return "\n".join(lines)
 
 
 def _format_leaderboard(data: dict) -> str:
-    """Format leaderboard rows as plain text (safe for handles with underscores)."""
+    """Format leaderboard rows as HTML with escaped handles."""
     medals = {1: "🥇 ", 2: "🥈 ", 3: "🥉 "}
-    lines = ["🏆 Streak Leaderboard"]
+    lines = ["<b>🏆 Streak Leaderboard</b>"]
 
     for row in data["top"]:
         prefix = medals.get(row["rank"], "")
         done_icon = "✅" if row["done_today"] else "⏳"
+        safe_handle = html.escape(str(row["cf_handle"]))
         lines.append(
-            f"{prefix}{row['rank']}. {row['cf_handle']} - {row['current_streak']} day streak {done_icon}"
+            f"{prefix}{row['rank']}. {safe_handle} - {row['current_streak']} day streak {done_icon}"
         )
 
     if data["total"] == 1:
@@ -459,11 +499,11 @@ def _handle_leaderboard_sync(chat_id: int) -> str:
     with SessionLocal() as db:
         user = db.get(User, chat_id)
         if user is None or not user.cf_handle:
-            return "ℹ️ You aren't registered yet. Use /register <handle> first."
+            return build_unregistered_screen()[0]
 
         data = get_leaderboard(db, chat_id)
         if data["total"] == 0:
-            return "🏆 Streak Leaderboard\nNo active users on the board yet."
+            return "<b>🏆 Streak Leaderboard</b>\nNo active users on the board yet."
         return _format_leaderboard(data)
 
 
@@ -472,14 +512,14 @@ def _handle_syncstreak_sync(chat_id: int) -> str:
     with SessionLocal() as db:
         user = db.get(User, chat_id)
         if user is None or not user.cf_handle:
-            return "ℹ️ You aren't registered yet. Use /register <handle> first."
+            return build_unregistered_screen()[0]
 
         poll_result = poll_user(db, user)
         db.refresh(user)
         backfill = backfill_streak(db, user)
 
         reply = (
-            f"🔄 Streak recalculated: current {backfill['current_streak']} days, "
+            f"🔄 <b>Streak recalculated:</b> current {backfill['current_streak']} days, "
             f"longest {backfill['longest_streak']} days."
         )
         if poll_result in ("skipped", "error"):
@@ -492,7 +532,7 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         return
     try:
         args = list(context.args or [])
-        text, markup, is_html = await asyncio.to_thread(
+        text, markup, is_html, send_bottom_kb = await asyncio.to_thread(
             _handle_start_ui_sync, update.effective_chat.id, args
         )
         await update.effective_message.reply_text(
@@ -501,6 +541,11 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
             parse_mode=ParseMode.HTML if is_html else None,
             disable_web_page_preview=True,
         )
+        if send_bottom_kb:
+            await update.effective_message.reply_text(
+                "Quick buttons are ready at the bottom ⬇️",
+                reply_markup=BOTTOM_KEYBOARD,
+            )
     except Exception:
         logger.exception("Unhandled error in /start for chat_id=%s", update.effective_chat.id)
         await update.effective_message.reply_text("⚠️ Something went wrong, try again.")
@@ -517,6 +562,10 @@ async def menu_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             parse_mode=ParseMode.HTML,
             disable_web_page_preview=True,
         )
+        await update.effective_message.reply_text(
+            "Quick buttons are ready at the bottom ⬇️",
+            reply_markup=BOTTOM_KEYBOARD,
+        )
     except Exception:
         logger.exception("Unhandled error in /menu for chat_id=%s", update.effective_chat.id)
         await update.effective_message.reply_text("⚠️ Something went wrong, try again.")
@@ -525,7 +574,34 @@ async def menu_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if update.effective_message is None:
         return
-    await update.effective_message.reply_text(_help_text())
+    await update.effective_message.reply_text(
+        _help_text(),
+        parse_mode=ParseMode.HTML,
+        disable_web_page_preview=True,
+    )
+
+
+async def keyboard_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if update.effective_message is None:
+        return
+    args = [a.strip().lower() for a in (context.args or []) if a.strip()]
+    if args == ["off"]:
+        await update.effective_message.reply_text(
+            "Quick buttons hidden. Use /keyboard on to show them again.",
+            reply_markup=ReplyKeyboardRemove(),
+        )
+        return
+    if args == ["on"]:
+        await update.effective_message.reply_text(
+            "Quick buttons are ready at the bottom ⬇️",
+            reply_markup=BOTTOM_KEYBOARD,
+        )
+        return
+    await update.effective_message.reply_text(
+        "Use <code>/keyboard on</code> to show the bottom buttons or "
+        "<code>/keyboard off</code> to hide them.",
+        parse_mode=ParseMode.HTML,
+    )
 
 
 async def register_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -534,11 +610,21 @@ async def register_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     try:
         args = context.args or []
         if len(args) != 1 or not args[0].strip():
-            await update.effective_message.reply_text("ℹ️ Usage: /register your_codeforces_handle")
+            await update.effective_message.reply_text(
+                "ℹ️ Usage: <code>/register your_codeforces_handle</code>",
+                parse_mode=ParseMode.HTML,
+            )
             return
         handle = args[0].strip()
-        reply = await asyncio.to_thread(_handle_register_sync, update.effective_chat.id, handle)
-        await update.effective_message.reply_text(reply)
+        reply, is_new_user = await asyncio.to_thread(
+            _handle_register_ui_sync, update.effective_chat.id, handle
+        )
+        await update.effective_message.reply_text(reply, parse_mode=ParseMode.HTML)
+        if is_new_user:
+            await update.effective_message.reply_text(
+                "Quick buttons are ready at the bottom ⬇️",
+                reply_markup=BOTTOM_KEYBOARD,
+            )
     except Exception:
         logger.exception("Unhandled error in /register for chat_id=%s", update.effective_chat.id)
         await update.effective_message.reply_text("⚠️ Something went wrong, try again.")
@@ -548,8 +634,14 @@ async def streak_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     if update.effective_chat is None or update.effective_message is None:
         return
     try:
-        reply = await asyncio.to_thread(_handle_streak_sync, update.effective_chat.id)
-        await update.effective_message.reply_text(reply)
+        reply, milestone_text = await asyncio.to_thread(
+            _handle_streak_with_milestone_sync, update.effective_chat.id
+        )
+        await update.effective_message.reply_text(reply, parse_mode=ParseMode.HTML)
+        if milestone_text is not None:
+            await update.effective_message.reply_text(
+                milestone_text, parse_mode=ParseMode.HTML
+            )
     except Exception:
         logger.exception("Unhandled error in /streak for chat_id=%s", update.effective_chat.id)
         await update.effective_message.reply_text("⚠️ Something went wrong, try again.")
@@ -571,7 +663,7 @@ async def settings_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -
             )
             return
         reply = await asyncio.to_thread(_handle_settings_sync, update.effective_chat.id, args)
-        await update.effective_message.reply_text(reply)
+        await update.effective_message.reply_text(html.escape(reply), parse_mode=ParseMode.HTML)
     except Exception:
         logger.exception("Unhandled error in /settings for chat_id=%s", update.effective_chat.id)
         await update.effective_message.reply_text("⚠️ Something went wrong, try again.")
@@ -606,7 +698,11 @@ async def contests_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     show_all = args == ["all"]
     try:
         reply = await asyncio.to_thread(_handle_contests_sync, update.effective_chat.id, show_all)
-        await update.effective_message.reply_text(reply)
+        await update.effective_message.reply_text(
+            reply,
+            parse_mode=ParseMode.HTML,
+            disable_web_page_preview=True,
+        )
     except Exception:
         logger.exception("Unhandled error in /contests for chat_id=%s", update.effective_chat.id)
         await update.effective_message.reply_text("⚠️ Something went wrong, try again.")
@@ -617,7 +713,7 @@ async def leaderboard_command(update: Update, context: ContextTypes.DEFAULT_TYPE
         return
     try:
         reply = await asyncio.to_thread(_handle_leaderboard_sync, update.effective_chat.id)
-        await update.effective_message.reply_text(reply)
+        await update.effective_message.reply_text(reply, parse_mode=ParseMode.HTML)
     except Exception:
         logger.exception("Unhandled error in /leaderboard for chat_id=%s", update.effective_chat.id)
         await update.effective_message.reply_text("⚠️ Something went wrong, try again.")
@@ -628,14 +724,69 @@ async def syncstreak_command(update: Update, context: ContextTypes.DEFAULT_TYPE)
         return
     try:
         reply = await asyncio.to_thread(_handle_syncstreak_sync, update.effective_chat.id)
-        await update.effective_message.reply_text(reply)
+        await update.effective_message.reply_text(reply, parse_mode=ParseMode.HTML)
     except Exception:
         logger.exception("Unhandled error in /syncstreak for chat_id=%s", update.effective_chat.id)
         await update.effective_message.reply_text("⚠️ Something went wrong, try again.")
 
 
+def _check_registered_sync(chat_id: int) -> bool:
+    with SessionLocal() as db:
+        user = db.get(User, chat_id)
+        return user is not None and bool(user.cf_handle)
+
+
+async def keyboard_tap_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Route exact persistent bottom keyboard button taps to their corresponding screens."""
+    if update.effective_chat is None or update.effective_message is None:
+        return
+    text = update.effective_message.text or ""
+    if text not in PERSISTENT_BUTTON_LABELS:
+        return
+
+    chat_id = update.effective_chat.id
+    try:
+        is_registered = await asyncio.to_thread(_check_registered_sync, chat_id)
+        if not is_registered:
+            unreg_text, unreg_markup = build_unregistered_screen()
+            await update.effective_message.reply_text(
+                unreg_text,
+                reply_markup=unreg_markup,
+                parse_mode=ParseMode.HTML,
+            )
+            return
+
+        if text == "📋 Menu":
+            reply, markup = await asyncio.to_thread(_handle_menu_sync, chat_id)
+            await update.effective_message.reply_text(
+                reply, reply_markup=markup, parse_mode=ParseMode.HTML, disable_web_page_preview=True
+            )
+        elif text == "📊 Streak":
+            await streak_command(update, context)
+        elif text == "💡 Recommend":
+            reply, markup = await asyncio.to_thread(_handle_recommend_ui_sync, chat_id, None)
+            await update.effective_message.reply_text(
+                reply, reply_markup=markup, parse_mode=ParseMode.HTML, disable_web_page_preview=True
+            )
+        elif text == "🏆 Leaderboard":
+            await leaderboard_command(update, context)
+        elif text == "📅 Contests":
+            reply = await asyncio.to_thread(_handle_contests_sync, chat_id, False)
+            await update.effective_message.reply_text(
+                reply, parse_mode=ParseMode.HTML, disable_web_page_preview=True
+            )
+        elif text == "⚙️ Settings":
+            reply, markup = await asyncio.to_thread(_handle_settings_home_ui_sync, chat_id)
+            await update.effective_message.reply_text(
+                reply, reply_markup=markup, parse_mode=ParseMode.HTML
+            )
+    except Exception:
+        logger.exception("Unhandled error in keyboard_tap_handler for chat_id=%s", chat_id)
+        await update.effective_message.reply_text("⚠️ Something went wrong, try again.")
+
+
 def build_application(force_ipv4: bool = False) -> Application:
-    """Create and configure the python-telegram-bot Application with command handlers."""
+    """Create and configure the python-telegram-bot Application with command and UI handlers."""
     builder = Application.builder().token(settings.telegram_bot_token)
 
     if force_ipv4:
@@ -667,6 +818,7 @@ def build_application(force_ipv4: bool = False) -> Application:
     application.add_handler(CommandHandler("start", start_command))
     application.add_handler(CommandHandler("menu", menu_command))
     application.add_handler(CommandHandler("help", help_command))
+    application.add_handler(CommandHandler("keyboard", keyboard_command))
     application.add_handler(CommandHandler("register", register_command))
     application.add_handler(CommandHandler("streak", streak_command))
     application.add_handler(CommandHandler("syncstreak", syncstreak_command))
@@ -675,4 +827,5 @@ def build_application(force_ipv4: bool = False) -> Application:
     application.add_handler(CommandHandler("contests", contests_command))
     application.add_handler(CommandHandler("leaderboard", leaderboard_command))
     application.add_handler(CallbackQueryHandler(handle_callback))
+    application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, keyboard_tap_handler))
     return application

@@ -5,6 +5,7 @@ from dataclasses import dataclass
 import html
 import logging
 import threading
+import time
 from typing import Any
 
 from sqlalchemy import select
@@ -16,9 +17,16 @@ from telegram.ext import ContextTypes
 from app.cache import known_tags, recommend_problem, top_tags
 from app.config import PUBLIC_URL
 from app.database import SessionLocal
+from app.messages import (
+    completion_milestone_for_user,
+    done_message,
+    final_call_message,
+    reminder_message,
+)
 from app.models import DailyLog, ProblemCache, User
+from app.poller import poll_user
 from app.telegram_send import send_message
-from app.timeutils import today_ist
+from app.timeutils import now_ist as current_now_ist, today_ist
 from app.ui import (
     build_action_result,
     build_buddy_invite_link_screen,
@@ -30,6 +38,7 @@ from app.ui import (
     build_main_menu,
     build_recommend_problem_screen,
     build_recommend_tags_screen,
+    build_reminder_markup,
     build_reminders_screen,
     build_settings_home,
     build_streak_rules_screen,
@@ -56,6 +65,9 @@ logger = logging.getLogger(__name__)
 
 _bot_username_lock = threading.Lock()
 _cached_bot_username: str | None = None
+_chk_rate_lock = threading.Lock()
+_chk_last_ts: dict[int, float] = {}
+CHK_NOW_COOLDOWN_SECONDS = 30.0
 
 
 @dataclass
@@ -155,7 +167,7 @@ def _handle_buddy_response(
             return CallbackOutcome(alert=msg, show_alert=True)
 
         inviter_safe = html.escape(inviter.cf_handle)
-        clean_name = opener_first_name.strip() or "Your friend"
+        clean_name = html.escape(opener_first_name.strip() or "Your friend")
         return CallbackOutcome(
             text=(
                 f"✅ You are now <b>{inviter_safe}</b>'s accountability buddy!\n"
@@ -195,6 +207,10 @@ def _process_callback_sync(
             return CallbackOutcome(text=text, markup=markup)
 
         # --- Navigation & Home / Menu actions ---
+        if data == "start:reg":
+            text, markup = build_unregistered_screen()
+            return CallbackOutcome(text=text, markup=markup)
+
         if data == "m:home":
             text, markup = _load_main_menu_for_user(db, user)
             return CallbackOutcome(text=text, markup=markup)
@@ -206,20 +222,100 @@ def _process_callback_sync(
         if data in ("rem:noop", "goal:noop"):
             return CallbackOutcome()
 
+        if data == "chk:now":
+            now_mono = time.monotonic()
+            with _chk_rate_lock:
+                last_check = _chk_last_ts.get(chat_id)
+                if last_check is not None and (now_mono - last_check) < CHK_NOW_COOLDOWN_SECONDS:
+                    return CallbackOutcome(
+                        alert="Please wait a few seconds before checking again.",
+                        show_alert=True,
+                    )
+                _chk_last_ts[chat_id] = now_mono
+
+            poll_result = poll_user(db, user)
+            if poll_result in ("skipped", "error"):
+                return CallbackOutcome(
+                    alert="Codeforces could not be checked right now. Try again shortly.",
+                    show_alert=True,
+                )
+
+            db.refresh(user)
+            now_ist = current_now_ist()
+            today = now_ist.date()
+            today_log = db.scalar(
+                select(DailyLog).where(
+                    DailyLog.telegram_chat_id == chat_id,
+                    DailyLog.log_date == today,
+                )
+            )
+            solved_today = today_log.problems_solved_count if today_log is not None else 0
+            goal = user.daily_target if user.daily_target > 0 else 1
+
+            if poll_result == "completed" or (today_log is not None and today_log.status == "COMPLETED"):
+                done_text = done_message(
+                    chat_id,
+                    today,
+                    user.cf_handle or "coder",
+                    user.current_streak,
+                    solved_today=solved_today,
+                    daily_target=goal,
+                )
+                _, markup = build_action_result(done_text, back_callback="m:home", back_label="⬅ Menu", is_html=True)
+                ms = (
+                    completion_milestone_for_user(user.current_streak, user.cf_handle)
+                    if poll_result == "completed"
+                    else None
+                )
+                return CallbackOutcome(
+                    text=done_text,
+                    markup=markup,
+                    notify=(chat_id, ms) if ms is not None else None,
+                )
+
+            now_minutes = now_ist.hour * 60 + now_ist.minute
+            if user.final_call_enabled and now_minutes >= int(user.final_call_minute):
+                msg_text = final_call_message(
+                    user.cf_handle or "coder",
+                    solved_today,
+                    goal,
+                    user.current_streak,
+                    now_ist,
+                )
+            else:
+                msg_text = reminder_message(
+                    user.cf_handle or "coder",
+                    solved_today,
+                    goal,
+                    user.current_streak,
+                    now_ist,
+                )
+            return CallbackOutcome(text=msg_text, markup=build_reminder_markup())
+
         if data in ("m:streak", "m:lb", "m:contests", "m:sync"):
             # Lazy import keeps app.bot <-> app.callbacks acyclic and reuses command logic/mocks.
             import app.bot as bot
 
+            ms: str | None = None
             if data == "m:streak":
-                plain = bot._handle_streak_sync(chat_id)
+                rendered, ms = bot._handle_streak_with_milestone_sync(chat_id)
             elif data == "m:lb":
-                plain = bot._handle_leaderboard_sync(chat_id)
+                rendered = bot._handle_leaderboard_sync(chat_id)
             elif data == "m:contests":
-                plain = bot._handle_contests_sync(chat_id, show_all=False)
+                rendered = bot._handle_contests_sync(chat_id, show_all=False)
             else:
-                plain = bot._handle_syncstreak_sync(chat_id)
-            text, markup = build_action_result(plain, back_callback="m:home", back_label="⬅ Menu")
-            return CallbackOutcome(text=text, markup=markup)
+                rendered = bot._handle_syncstreak_sync(chat_id)
+            text, markup = build_action_result(
+                rendered,
+                back_callback="m:home",
+                back_label="⬅ Menu",
+                is_html=True,
+            )
+            return CallbackOutcome(
+                text=text,
+                markup=markup,
+                notify=(chat_id, ms) if ms is not None else None,
+            )
 
         # --- Recommend ---
         if data in ("m:rec", "rec:more"):

@@ -13,10 +13,19 @@ from app.codeforces import fetch_upcoming_contests
 from app.contests import run_contest_alerts
 
 from app.config import ROLLOVER_HOUR_IST, ROLLOVER_MINUTE_IST
+from app.messages import (
+    buddy_alert_message,
+    completion_milestone_for_user,
+    done_message,
+    final_call_message,
+    missed_message,
+    reminder_message,
+)
 from app.models import DailyLog, User
 from app.poller import poll_user
 from app.telegram_send import send_message
 from app.timeutils import IST, now_ist as current_now_ist
+from app.ui import build_reminder_reply_markup_dict
 
 logger = logging.getLogger(__name__)
 
@@ -34,21 +43,41 @@ def _get_active_users(db: Session) -> list[User]:
     )
 
 
-def _deliver_message(chat_id: int, text: str, dry_run_messages: bool) -> str:
+def _deliver_message(
+    chat_id: int,
+    text: str,
+    dry_run_messages: bool,
+    *,
+    reply_markup: dict[str, Any] | None = None,
+) -> str:
     """Log in dry-run mode or send via Telegram API, never raising."""
     if dry_run_messages:
         logger.info("[DRY RUN] chat_id=%s | %s", chat_id, text)
         return "ok"
     try:
+        if reply_markup is not None:
+            return send_message(chat_id, text, reply_markup=reply_markup)
         return send_message(chat_id, text)
     except Exception as exc:
         logger.warning("Message delivery failed for chat_id=%s (%s)", chat_id, type(exc).__name__)
         return "error"
 
 
-def _send_to_user(db: Session, user: User, text: str, dry_run_messages: bool) -> str:
+def _send_to_user(
+    db: Session,
+    user: User,
+    text: str,
+    dry_run_messages: bool,
+    *,
+    reply_markup: dict[str, Any] | None = None,
+) -> str:
     """Send a message to a user and deactivate them if Telegram returns 403 forbidden."""
-    res = _deliver_message(user.telegram_chat_id, text, dry_run_messages)
+    res = _deliver_message(
+        user.telegram_chat_id,
+        text,
+        dry_run_messages,
+        reply_markup=reply_markup,
+    )
     if res == "forbidden":
         user.is_active = False
         db.commit()
@@ -141,18 +170,18 @@ def run_tick(
                     db.commit()
                     newly_missed += 1
 
-                    missed_text = (
-                        f"😔 You missed your Codeforces goal on {old_log.log_date.isoformat()}, "
-                        "so your streak reset to 0.\n"
-                        "Fresh start today — solve one problem to start a new streak! 💪"
+                    missed_text = missed_message(
+                        user.telegram_chat_id,
+                        old_log.log_date,
+                        user.cf_handle or "coder",
                     )
                     _send_to_user(db, user, missed_text, dry_run_messages)
 
                     if user.buddy_chat_id is not None:
                         buddy_alerts_due += 1
-                        buddy_text = (
-                            f"👀 Buddy alert: {user.cf_handle} missed their Codeforces goal "
-                            f"on {old_log.log_date.isoformat()}."
+                        buddy_text = buddy_alert_message(
+                            user.cf_handle or "your buddy",
+                            old_log.log_date,
                         )
                         buddy_res = _deliver_message(
                             user.buddy_chat_id, buddy_text, dry_run_messages
@@ -196,12 +225,31 @@ def run_tick(
             if res == "completed":
                 completed_today += 1
                 db.refresh(user)
-                _send_to_user(
-                    db,
-                    user,
-                    f"✅ Done for today! Streak: {user.current_streak} 🔥",
-                    dry_run_messages,
+                today_log = db.scalar(
+                    select(DailyLog).where(
+                        DailyLog.telegram_chat_id == user.telegram_chat_id,
+                        DailyLog.log_date == today,
+                    )
                 )
+                solved_count = (
+                    today_log.problems_solved_count
+                    if today_log is not None
+                    else (user.daily_target if user.daily_target > 0 else 1)
+                )
+                done_text = done_message(
+                    user.telegram_chat_id,
+                    today,
+                    user.cf_handle or "coder",
+                    user.current_streak,
+                    solved_today=solved_count,
+                    daily_target=user.daily_target,
+                )
+                done_res = _send_to_user(db, user, done_text, dry_run_messages)
+                milestone_text = completion_milestone_for_user(
+                    user.current_streak, user.cf_handle
+                )
+                if milestone_text is not None and done_res == "ok" and user.is_active:
+                    _send_to_user(db, user, milestone_text, dry_run_messages)
             elif res in ("skipped", "error"):
                 skipped_cf_errors += 1
             elif res in ("no_new_solves", "progress"):
@@ -221,13 +269,20 @@ def run_tick(
                     if user.final_call_enabled and now_minutes >= final_minute:
                         if today_log.status != "FINAL_CALL":
                             if user.reminders_enabled:
-                                final_text = (
-                                    f"🚨 Final call! You've solved {today_log.problems_solved_count} "
-                                    f"of {goal} today.\n"
-                                    f"Only {time_left} left before midnight IST — protect your "
-                                    f"{user.current_streak}-day streak!"
+                                final_text = final_call_message(
+                                    user.cf_handle or "coder",
+                                    today_log.problems_solved_count,
+                                    goal,
+                                    user.current_streak,
+                                    current_ist,
                                 )
-                                send_res = _send_to_user(db, user, final_text, dry_run_messages)
+                                send_res = _send_to_user(
+                                    db,
+                                    user,
+                                    final_text,
+                                    dry_run_messages,
+                                    reply_markup=build_reminder_reply_markup_dict(),
+                                )
                                 if send_res == "ok":
                                     today_log.status = "FINAL_CALL"
                                     db.commit()
@@ -243,13 +298,20 @@ def run_tick(
                         )
                         today_log.status = "REMINDING"
                         if due and user.reminders_enabled:
-                            reminder_text = (
-                                f"⏰ You haven't solved today's Codeforces problem yet "
-                                f"({today_log.problems_solved_count} of {goal}).\n"
-                                f"Your {user.current_streak}-day streak is at risk — "
-                                f"{time_left} left until midnight IST!"
+                            reminder_text = reminder_message(
+                                user.cf_handle or "coder",
+                                today_log.problems_solved_count,
+                                goal,
+                                user.current_streak,
+                                current_ist,
                             )
-                            send_res = _send_to_user(db, user, reminder_text, dry_run_messages)
+                            send_res = _send_to_user(
+                                db,
+                                user,
+                                reminder_text,
+                                dry_run_messages,
+                                reply_markup=build_reminder_reply_markup_dict(),
+                            )
                             if send_res == "ok":
                                 today_log.last_reminded_at = current_ist
                                 today_log.reminders_sent += 1
