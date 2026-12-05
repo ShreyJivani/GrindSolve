@@ -6,12 +6,15 @@ from urllib.parse import quote
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, ReplyKeyboardMarkup
 
-from app.messages import welcome_message
+from app.messages import no_recommend_message, recommend_problem_message, welcome_message
 from app.models import User
 from app.user_settings import (
     ALLOWED_DIVS,
     RATING_PRESETS,
+    RECOMMEND_PRESETS,
     describe_interval,
+    describe_recommend_range,
+    effective_recommend_bounds,
     format_contest_divs,
     format_minute,
     get_settings,
@@ -189,6 +192,7 @@ def build_settings_home(user: User) -> tuple[str, InlineKeyboardMarkup]:
     ca_timing = ", ".join(timing_parts) if timing_parts else "none"
     repeats = "ON" if user.count_repeats else "OFF"
     attempts = "ON" if user.count_attempts else "OFF"
+    rec_range = html.escape(describe_recommend_range(user))
     buddy = f"<code>{user.buddy_chat_id}</code>" if user.buddy_chat_id is not None else "not set"
 
     text = (
@@ -198,6 +202,7 @@ def build_settings_home(user: User) -> tuple[str, InlineKeyboardMarkup]:
         f"• <b>Daily goal:</b> {target} problem(s), min rating {min_rating}\n"
         f"• <b>Contest alerts:</b> {ca_state} ({ca_divs}; {ca_timing} before)\n"
         f"• <b>Streak rules:</b> repeats {repeats}, attempts {attempts}\n"
+        f"• <b>Recommendations:</b> {rec_range}\n"
         f"• <b>Buddy:</b> {buddy}"
     )
 
@@ -212,9 +217,10 @@ def build_settings_home(user: User) -> tuple[str, InlineKeyboardMarkup]:
                 InlineKeyboardButton("🔁 Streak rules", callback_data="rule:v"),
             ],
             [
+                InlineKeyboardButton("💡 Recommendations", callback_data="rr:v"),
                 InlineKeyboardButton("👥 Buddy", callback_data="bud:v"),
-                InlineKeyboardButton("⬅ Menu", callback_data="m:home"),
             ],
+            [InlineKeyboardButton("⬅ Menu", callback_data="m:home")],
         ]
     )
     return text, keyboard
@@ -459,52 +465,164 @@ def build_buddy_request_screen(
     return text, keyboard
 
 
-def build_recommend_problem_screen(
-    problem: dict[str, Any], *, active_tag: str | None = None
-) -> tuple[str, InlineKeyboardMarkup]:
-    """Build HTML problem recommendation card with Another/Tag/Menu buttons."""
-    safe_name = html.escape(str(problem["name"]))
-    tags_list = [html.escape(str(t)) for t in (problem.get("tags") or [])]
-    tags_str = ", ".join(tags_list) if tags_list else "none"
-    rating = problem.get("rating")
-    rating_str = str(rating) if rating is not None else "unrated"
-    link = f"https://codeforces.com/problemset/problem/{problem['contest_id']}/{problem['index']}"
-
-    tag_line = (
-        f"🏷️ Filter: <code>{html.escape(active_tag)}</code>\n" if active_tag else ""
+def _format_rec_callback(
+    action: str,
+    tag: str | None = None,
+    rating_range: tuple[int, int] | None = None,
+) -> tuple[str, bool]:
+    """Encode 'rec:<action>[:<tag>[:<min>-<max>]]' within 64 bytes without truncating tags."""
+    range_part = (
+        f"{int(rating_range[0])}-{int(rating_range[1])}" if rating_range is not None else ""
     )
+    clean_tag = tag.strip() if tag and tag.strip() else ""
+
+    if clean_tag and range_part:
+        candidate = f"rec:{action}:{clean_tag}:{range_part}"
+    elif clean_tag:
+        candidate = f"rec:{action}:{clean_tag}"
+    elif range_part:
+        candidate = f"rec:{action}::{range_part}"
+    else:
+        candidate = f"rec:{action}"
+
+    if len(candidate.encode("utf-8")) <= 64:
+        assert len(candidate.encode("utf-8")) <= 64
+        return candidate, False
+
+    fallback = f"rec:{action}::{range_part}" if range_part else f"rec:{action}"
+    assert len(fallback.encode("utf-8")) <= 64
+    return fallback, True
+
+
+def build_recommend_range_screen(user: User) -> tuple[str, InlineKeyboardMarkup]:
+    """Build the '💡 Recommendations' range editor screen."""
+    is_auto = user.recommend_min is None or user.recommend_max is None
+    eff_min, eff_max = effective_recommend_bounds(user)
+    if is_auto:
+        mode_desc = f"Auto ({eff_min}-{eff_max}, widens up to 3500)"
+    else:
+        mode_desc = f"Custom ({eff_min}-{eff_max}, strict)"
+
     text = (
-        f"🎯 <b>{safe_name}</b>\n"
-        f"{tag_line}"
-        f"📊 Rating: {rating_str}\n"
-        f"🏷️ Tags: {tags_str}\n"
-        f"🔗 {html.escape(link)}"
+        "💡 <b>Recommendations</b>\n\n"
+        f"• <b>Current mode:</b> {html.escape(mode_desc)}\n\n"
+        "<i>Separate from your streak minimum rating. Custom ranges are strict unless widened.</i>"
     )
 
-    more_cb = "rec:more"
-    if active_tag:
-        candidate = f"rec:more:{active_tag}"
-        if len(candidate.encode("utf-8")) <= 64:
-            more_cb = candidate
+    auto_btn = InlineKeyboardButton(
+        "🎯 Auto ✅" if is_auto else "🎯 Auto",
+        callback_data="rr:auto",
+    )
+    preset_buttons = [
+        InlineKeyboardButton(
+            f"✅ {lo}-{hi}" if (not is_auto and eff_min == lo and eff_max == hi) else f"{lo}-{hi}",
+            callback_data=f"rr:p:{lo}-{hi}",
+        )
+        for lo, hi in RECOMMEND_PRESETS
+    ]
+    preset_rows = [preset_buttons[i : i + 3] for i in range(0, len(preset_buttons), 3)]
+
+    rows: list[list[InlineKeyboardButton]] = [
+        [auto_btn],
+        *preset_rows,
+        [
+            InlineKeyboardButton(f"Min: {eff_min}", callback_data="rr:noop"),
+            InlineKeyboardButton("−100", callback_data="rr:min:-"),
+            InlineKeyboardButton("+100", callback_data="rr:min:+"),
+        ],
+        [
+            InlineKeyboardButton(f"Max: {eff_max}", callback_data="rr:noop"),
+            InlineKeyboardButton("−100", callback_data="rr:max:-"),
+            InlineKeyboardButton("+100", callback_data="rr:max:+"),
+        ],
+        [InlineKeyboardButton("⬅ Back", callback_data="s:home")],
+    ]
+    for row in rows:
+        for btn in row:
+            if btn.callback_data is not None:
+                assert len(btn.callback_data.encode("utf-8")) <= 64
+    return text, InlineKeyboardMarkup(rows)
+
+
+def build_recommend_problem_screen(
+    problem: dict[str, Any],
+    *,
+    active_tag: str | None = None,
+    range_label: str = "Auto",
+    one_off_range: tuple[int, int] | None = None,
+    widened_from: str | None = None,
+) -> tuple[str, InlineKeyboardMarkup]:
+    """Build HTML problem recommendation card with Another/Tag/Range/Menu buttons."""
+    text = recommend_problem_message(
+        problem,
+        active_tag=active_tag,
+        range_label=range_label,
+        widened_from=widened_from,
+    )
+
+    more_cb, _ = _format_rec_callback("more", active_tag, one_off_range)
+    pick_tag_cb, _ = _format_rec_callback("tag", None, one_off_range)
 
     keyboard = InlineKeyboardMarkup(
         [
             [
                 InlineKeyboardButton("🎲 Another one", callback_data=more_cb),
-                InlineKeyboardButton("🏷 Pick a tag", callback_data="rec:tag"),
+                InlineKeyboardButton("🏷 Pick a tag", callback_data=pick_tag_cb),
             ],
-            [InlineKeyboardButton("⬅ Menu", callback_data="m:home")],
+            [
+                InlineKeyboardButton("🎚 Range", callback_data="rr:v"),
+                InlineKeyboardButton("⬅ Menu", callback_data="m:home"),
+            ],
         ]
     )
     return text, keyboard
 
 
-def build_recommend_tags_screen(tags: list[str]) -> tuple[str, InlineKeyboardMarkup]:
-    """Build up to 12 tag chips (skipping any exceeding 64-byte callback_data limit)."""
+def build_recommend_empty_screen(
+    *,
+    active_tag: str | None = None,
+    range_label: str = "Auto",
+    widen_range: tuple[int, int] | None = None,
+    already_widened: bool = False,
+) -> tuple[str, InlineKeyboardMarkup]:
+    """Build no-match HTML screen with Widen by 200 (for custom ranges), Change range, and Menu."""
+    text = no_recommend_message(
+        active_tag=active_tag,
+        range_label=range_label,
+        already_widened=already_widened,
+    )
+    is_custom = widen_range is not None and range_label != "Auto"
+    if is_custom and not already_widened:
+        widen_cb, _ = _format_rec_callback("widen", active_tag, widen_range)
+        rows = [
+            [InlineKeyboardButton("↔ Widen by 200", callback_data=widen_cb)],
+            [
+                InlineKeyboardButton("🎚 Change range", callback_data="rr:v"),
+                InlineKeyboardButton("⬅ Menu", callback_data="m:home"),
+            ],
+        ]
+    else:
+        pick_tag_cb, _ = _format_rec_callback("tag", None, widen_range if is_custom else None)
+        rows = [
+            [
+                InlineKeyboardButton("🏷 Pick a tag", callback_data=pick_tag_cb),
+                InlineKeyboardButton("🎚 Change range", callback_data="rr:v"),
+            ],
+            [InlineKeyboardButton("⬅ Menu", callback_data="m:home")],
+        ]
+    return text, InlineKeyboardMarkup(rows)
+
+
+def build_recommend_tags_screen(
+    tags: list[str],
+    *,
+    one_off_range: tuple[int, int] | None = None,
+) -> tuple[str, InlineKeyboardMarkup]:
+    """Build up to 12 tag chips (dropping any exceeding 64-byte callback_data limit)."""
     safe_buttons: list[InlineKeyboardButton] = []
     for raw_tag in tags:
-        cb = f"rec:tag:{raw_tag}"
-        if len(cb.encode("utf-8")) > 64:
+        cb, dropped = _format_rec_callback("tag", raw_tag, one_off_range)
+        if dropped:
             continue
         safe_buttons.append(InlineKeyboardButton(raw_tag, callback_data=cb))
         if len(safe_buttons) >= 12:
@@ -515,8 +633,13 @@ def build_recommend_tags_screen(tags: list[str]) -> tuple[str, InlineKeyboardMar
     ]
     rows.append([InlineKeyboardButton("⬅ Menu", callback_data="m:home")])
 
+    range_note = (
+        f" (range {one_off_range[0]}-{one_off_range[1]})"
+        if one_off_range is not None
+        else ""
+    )
     text = (
-        "🏷 <b>Pick a problem tag</b>\n\n"
+        f"🏷 <b>Pick a problem tag</b>{html.escape(range_note)}\n\n"
         + ("Choose a tag below to get a matching recommendation:" if safe_buttons else "No tags available yet.")
     )
     return text, InlineKeyboardMarkup(rows)

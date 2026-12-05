@@ -262,6 +262,72 @@ def welcome_message() -> str:
     )
 
 
+def recommend_problem_message(
+    problem: dict[str, object],
+    *,
+    active_tag: str | None = None,
+    range_label: str = "Auto",
+    widened_from: str | None = None,
+) -> str:
+    """Build HTML problem recommendation card including rating range line."""
+    safe_name = html.escape(str(problem["name"]))
+    raw_tags = problem.get("tags") or []
+    tags_list = (
+        [html.escape(str(t)) for t in raw_tags]
+        if isinstance(raw_tags, Sequence) and not isinstance(raw_tags, (str, bytes))
+        else []
+    )
+    tags_str = ", ".join(tags_list) if tags_list else "none"
+    rating = problem.get("rating")
+    rating_str = str(rating) if rating is not None else "unrated"
+    link = f"https://codeforces.com/problemset/problem/{problem['contest_id']}/{problem['index']}"
+    safe_range = html.escape(range_label or "Auto")
+    range_note = " (widened ±200)" if widened_from else ""
+
+    lines = [f"🎯 <b>{safe_name}</b>"]
+    if active_tag:
+        lines.append(f"🏷️ Filter: <code>{html.escape(active_tag)}</code>")
+    lines.extend(
+        [
+            f"📊 Rating: {rating_str}",
+            f"🎚 Range: {safe_range}{range_note}",
+            f"🏷️ Tags: {tags_str}",
+            f"🔗 {html.escape(link)}",
+        ]
+    )
+    return _clamp_message("\n".join(lines))
+
+
+def no_recommend_message(
+    *,
+    active_tag: str | None = None,
+    range_label: str = "Auto",
+    already_widened: bool = False,
+) -> str:
+    """Build HTML message when no unsolved problem matches a custom or Auto range."""
+    safe_range = html.escape(range_label or "Auto")
+    if range_label == "Auto":
+        return _clamp_message(
+            "😅 No matching unsolved problem found right now. "
+            "Try a different tag or adjust your range in Settings."
+        )
+    if active_tag:
+        safe_tag = html.escape(active_tag)
+        if already_widened:
+            return _clamp_message(
+                f"😅 No unsolved problems found for {safe_tag} in {safe_range} "
+                "(even after widening by 200)."
+            )
+        return _clamp_message(
+            f"😅 No unsolved problems found for {safe_tag} in {safe_range}."
+        )
+    if already_widened:
+        return _clamp_message(
+            f"😅 No unsolved problems found in {safe_range} (even after widening by 200)."
+        )
+    return _clamp_message(f"😅 No unsolved problems found in {safe_range}.")
+
+
 def help_message() -> str:
     """Build the HTML command reference listing all commands and persistent buttons."""
     return _clamp_message(
@@ -269,7 +335,7 @@ def help_message() -> str:
         "/menu — open the interactive menu\n"
         "/register &lt;handle&gt; — link or change your Codeforces handle\n"
         "/streak — today's progress bar, 7-day strip, and streak\n"
-        "/recommend [tag] — get an unsolved problem recommendation\n"
+        "/recommend [tag] [min-max] — get an unsolved problem recommendation\n"
         "/contests [all] — upcoming contests\n"
         "/leaderboard — view the streak ranking\n"
         "/settings — reminders, goals, contests, rules, buddy\n"
@@ -283,3 +349,69 @@ def help_message() -> str:
         "📅 Contests | ⚙️ Settings\n"
         "Use the buttons at the bottom, or the ☰ menu next to the message box."
     )
+
+
+def recommend_problem_message(
+    problem: dict[str, object],
+    *,
+    active_tag: str | None = None,
+    range_label: str = "Auto",
+    widened_from: str | None = None,
+) -> str:
+    """Build HTML problem recommendation card including rating range line."""
+    safe_name = html.escape(str(problem["name"]))
+    raw_tags = problem.get("tags") or []
+    tags_list = (
+        [html.escape(str(t)) for t in raw_tags]
+        if isinstance(raw_tags, Sequence) and not isinstance(raw_tags, (str, bytes))
+        else []
+    )
+    tags_str = ", ".join(tags_list) if tags_list else "none"
+    rating = problem.get("rating")
+    rating_str = str(rating) if rating is not None else "unrated"
+    link = f"https://codeforces.com/problemset/problem/{problem['contest_id']}/{problem['index']}"
+    safe_range = html.escape(range_label or "Auto")
+    range_note = " (widened ±200)" if widened_from else ""
+
+    lines = [f"🎯 <b>{safe_name}</b>"]
+    if active_tag:
+        lines.append(f"🏷️ Filter: <code>{html.escape(active_tag)}</code>")
+    lines.extend(
+        [
+            f"📊 Rating: {rating_str}",
+            f"🎚 Range: {safe_range}{range_note}",
+            f"🏷️ Tags: {tags_str}",
+            f"🔗 {html.escape(link)}",
+        ]
+    )
+    return _clamp_message("\n".join(lines))
+
+
+def no_recommend_message(
+    *,
+    active_tag: str | None = None,
+    range_label: str = "Auto",
+    already_widened: bool = False,
+) -> str:
+    """Build HTML message when no unsolved problem matches a custom or Auto range."""
+    safe_range = html.escape(range_label or "Auto")
+    if range_label == "Auto":
+        return _clamp_message(
+            "😅 No matching unsolved problem found right now. "
+            "Try a different tag or adjust your range in Settings."
+        )
+    if active_tag:
+        safe_tag = html.escape(active_tag)
+        if already_widened:
+            return _clamp_message(
+                f"😅 No unsolved problems found for {safe_tag} in {safe_range} "
+                "(even after widening by 200)."
+            )
+        return _clamp_message(
+            f"😅 No unsolved problems found for {safe_tag} in {safe_range}."
+        )
+    if already_widened:
+        return _clamp_message(
+            f"😅 No unsolved problems found in {safe_range} (even after widening by 200)."
+        )
+    return _clamp_message(f"😅 No unsolved problems found in {safe_range}.")

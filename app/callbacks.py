@@ -36,7 +36,9 @@ from app.ui import (
     build_daily_goal_screen,
     build_error_screen,
     build_main_menu,
+    build_recommend_empty_screen,
     build_recommend_problem_screen,
+    build_recommend_range_screen,
     build_recommend_tags_screen,
     build_reminder_markup,
     build_reminders_screen,
@@ -45,7 +47,9 @@ from app.ui import (
     build_unregistered_screen,
 )
 from app.user_settings import (
+    describe_recommend_range,
     make_buddy_token,
+    parse_range_text,
     set_buddy_chat_id,
     set_contest_alerts_enabled,
     set_contest_timing,
@@ -56,8 +60,12 @@ from app.user_settings import (
     set_final_call_minute,
     set_interval,
     set_min_rating,
+    set_recommend_auto,
+    set_recommend_range,
     set_reminder_start,
     set_reminders_enabled,
+    step_recommend_max,
+    step_recommend_min,
     toggle_contest_div,
 )
 
@@ -99,8 +107,29 @@ def _load_main_menu_for_user(db: Any, user: User) -> tuple[str, InlineKeyboardMa
     )
 
 
+def _parse_rec_tag_and_range(rest: str) -> tuple[str | None, tuple[int, int] | None]:
+    """Decode '<tag>:<min>-<max>', '<tag>', '::<min>-<max>', or '<min>-<max>' payload."""
+    if not rest:
+        return None, None
+    if ":" in rest:
+        tag_part, range_part = rest.rsplit(":", 1)
+        parsed_range = parse_range_text(range_part)
+        if parsed_range is not None:
+            return (tag_part.strip() or None), parsed_range
+        if not tag_part.strip():
+            return None, None
+    parsed_only = parse_range_text(rest)
+    if parsed_only is not None:
+        return None, parsed_only
+    return (rest.strip() or None), None
+
+
 def _recommend_screen_for_user(
-    db: Any, user: User, tag: str | None
+    db: Any,
+    user: User,
+    tag: str | None,
+    rating_range: tuple[int, int] | None = None,
+    widen: int = 0,
 ) -> tuple[str, InlineKeyboardMarkup]:
     has_cache = db.scalar(select(ProblemCache.problem_key).limit(1)) is not None
     if not has_cache:
@@ -120,14 +149,42 @@ def _recommend_screen_for_user(
             )
         canonical_tag = matched
 
-    problem = recommend_problem(db, user, tag=canonical_tag)
+    if rating_range is not None:
+        range_label = f"{int(rating_range[0])}-{int(rating_range[1])}"
+        effective_range: tuple[int, int] | None = (int(rating_range[0]), int(rating_range[1]))
+        one_off_range: tuple[int, int] | None = effective_range
+    elif user.recommend_min is not None and user.recommend_max is not None:
+        effective_range = (int(user.recommend_min), int(user.recommend_max))
+        range_label = describe_recommend_range(user)
+        one_off_range = None
+    else:
+        effective_range = None
+        range_label = "Auto"
+        one_off_range = None
+
+    problem = recommend_problem(
+        db,
+        user,
+        tag=canonical_tag,
+        rating_range=rating_range,
+        widen=widen,
+    )
     if problem is None:
-        return build_action_result(
-            "😅 No matching unsolved problem found right now. Try a different tag or lower your min rating in Settings.",
-            extra_rows=[[InlineKeyboardButton("🏷 Pick a tag", callback_data="rec:tag")]],
+        return build_recommend_empty_screen(
+            active_tag=canonical_tag,
+            range_label=range_label,
+            widen_range=effective_range,
+            already_widened=(widen > 0),
         )
 
-    return build_recommend_problem_screen(problem, active_tag=canonical_tag)
+    widened_from = range_label if (widen > 0 and effective_range is not None) else None
+    return build_recommend_problem_screen(
+        problem,
+        active_tag=canonical_tag,
+        range_label=range_label,
+        one_off_range=one_off_range,
+        widened_from=widened_from,
+    )
 
 
 def _handle_buddy_response(
@@ -219,7 +276,7 @@ def _process_callback_sync(
             text, markup = build_settings_home(user)
             return CallbackOutcome(text=text, markup=markup)
 
-        if data in ("rem:noop", "goal:noop"):
+        if data in ("rem:noop", "goal:noop", "rr:noop"):
             return CallbackOutcome()
 
         if data == "chk:now":
@@ -323,8 +380,29 @@ def _process_callback_sync(
             return CallbackOutcome(text=text, markup=markup)
 
         if data.startswith("rec:more:"):
-            tag = data[len("rec:more:") :]
-            text, markup = _recommend_screen_for_user(db, user, tag=tag)
+            tag, parsed_range = _parse_rec_tag_and_range(data[len("rec:more:") :])
+            text, markup = _recommend_screen_for_user(
+                db, user, tag=tag, rating_range=parsed_range
+            )
+            return CallbackOutcome(text=text, markup=markup)
+
+        if data == "rec:widen" or data.startswith("rec:widen:"):
+            rest = data[len("rec:widen:") :] if data.startswith("rec:widen:") else ""
+            tag, widen_range = _parse_rec_tag_and_range(rest)
+            saved_matches = (
+                widen_range is not None
+                and user.recommend_min is not None
+                and user.recommend_max is not None
+                and (int(user.recommend_min), int(user.recommend_max)) == widen_range
+            )
+            override_range = None if saved_matches else widen_range
+            text, markup = _recommend_screen_for_user(
+                db,
+                user,
+                tag=tag,
+                rating_range=override_range,
+                widen=200,
+            )
             return CallbackOutcome(text=text, markup=markup)
 
         if data == "rec:tag":
@@ -332,8 +410,43 @@ def _process_callback_sync(
             return CallbackOutcome(text=text, markup=markup)
 
         if data.startswith("rec:tag:"):
-            tag = data[len("rec:tag:") :]
-            text, markup = _recommend_screen_for_user(db, user, tag=tag)
+            tag, parsed_range = _parse_rec_tag_and_range(data[len("rec:tag:") :])
+            if tag is None and parsed_range is not None:
+                text, markup = build_recommend_tags_screen(
+                    top_tags(db, limit=25), one_off_range=parsed_range
+                )
+            else:
+                text, markup = _recommend_screen_for_user(
+                    db, user, tag=tag, rating_range=parsed_range
+                )
+            return CallbackOutcome(text=text, markup=markup)
+
+        # --- Recommendation range screen ---
+        if data == "rr:v":
+            text, markup = build_recommend_range_screen(user)
+            return CallbackOutcome(text=text, markup=markup)
+
+        if data in ("rr:auto", "rr:min:+", "rr:min:-", "rr:max:+", "rr:max:-") or data.startswith("rr:p:"):
+            if data == "rr:auto":
+                ok, msg = set_recommend_auto(db, user)
+            elif data == "rr:min:+":
+                ok, msg = step_recommend_min(db, user, 100)
+            elif data == "rr:min:-":
+                ok, msg = step_recommend_min(db, user, -100)
+            elif data == "rr:max:+":
+                ok, msg = step_recommend_max(db, user, 100)
+            elif data == "rr:max:-":
+                ok, msg = step_recommend_max(db, user, -100)
+            else:
+                parsed = parse_range_text(data[len("rr:p:") :])
+                if parsed is None:
+                    return CallbackOutcome(alert="Invalid recommendation range.", show_alert=True, handled=False)
+                ok, msg = set_recommend_range(db, user, parsed[0], parsed[1])
+
+            db.refresh(user)
+            text, markup = build_recommend_range_screen(user)
+            if not ok:
+                return CallbackOutcome(text=text, markup=markup, alert=msg, show_alert=True)
             return CallbackOutcome(text=text, markup=markup)
 
         # --- Reminders screen ---

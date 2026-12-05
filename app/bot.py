@@ -4,6 +4,7 @@ import asyncio
 from datetime import timedelta
 import html
 import logging
+import re
 
 import httpx
 from sqlalchemy import delete, func, select
@@ -49,15 +50,19 @@ from app.ui import (
 )
 from app.user_settings import (
     describe_interval,
+    describe_recommend_range,
     format_contest_divs,
     format_minute,
     get_settings,
     parse_contest_divs,
+    parse_range_text,
     set_buddy_chat_id,
     set_count_attempts,
     set_count_repeats,
     set_daily_target,
     set_min_rating,
+    set_recommend_auto,
+    set_recommend_range,
     verify_buddy_token,
 )
 
@@ -127,14 +132,16 @@ def _handle_settings_home_ui_sync(chat_id: int) -> tuple[str, InlineKeyboardMark
 
 
 def _handle_recommend_ui_sync(
-    chat_id: int, tag: str | None
+    chat_id: int,
+    tag: str | None,
+    rating_range: tuple[int, int] | None = None,
 ) -> tuple[str, InlineKeyboardMarkup]:
     """Build interactive /recommend problem HTML screen or /register instructions."""
     with SessionLocal() as db:
         user = db.get(User, chat_id)
         if user is None or not user.cf_handle:
             return build_unregistered_screen()
-        return _recommend_screen_for_user(db, user, tag=tag)
+        return _recommend_screen_for_user(db, user, tag=tag, rating_range=rating_range)
 
 
 def _help_text() -> str:
@@ -309,6 +316,7 @@ def _format_settings(user: User) -> str:
         f"⚙️ Settings for {user.cf_handle}:\n"
         f"• Daily target: {user.daily_target}\n"
         f"• Minimum rating: {min_rating}\n"
+        f"• Recommend range: {describe_recommend_range(user)}\n"
         f"• Buddy chat ID: {buddy}\n"
         f"• Count repeats: {repeats}\n"
         f"• Count attempts: {attempts}\n"
@@ -318,6 +326,7 @@ def _format_settings(user: User) -> str:
         "Update with:\n"
         "/settings target <1-10>\n"
         "/settings minrating <0 or 800-3500>\n"
+        "/settings recrange <min> <max> | auto\n"
         "/settings buddy <chat_id | off>\n"
         "/settings repeats <on | off>\n"
         "/settings attempts <on | off>"
@@ -334,13 +343,40 @@ def _handle_settings_sync(chat_id: int, args: list[str]) -> str:
         if not args:
             return _format_settings(user)
 
+        subcmd = args[0].lower()
+
+        if subcmd == "recrange":
+            if len(args) == 2 and args[1].strip().lower() == "auto":
+                ok, msg = set_recommend_auto(db, user)
+                return f"✅ {msg}" if ok else f"❌ {msg}"
+            if len(args) == 2:
+                parsed = parse_range_text(args[1])
+                if parsed is not None:
+                    ok, msg = set_recommend_range(db, user, parsed[0], parsed[1])
+                    return f"✅ {msg}" if ok else f"❌ {msg}"
+                return (
+                    "❌ Use '/settings recrange <min> <max>' "
+                    "(multiples of 100 from 800 to 3500) or '/settings recrange auto'."
+                )
+            if len(args) == 3:
+                try:
+                    min_val = int(args[1].strip())
+                    max_val = int(args[2].strip())
+                except ValueError:
+                    return "❌ Range bounds must be whole numbers (multiples of 100 from 800 to 3500)."
+                ok, msg = set_recommend_range(db, user, min_val, max_val)
+                return f"✅ {msg}" if ok else f"❌ {msg}"
+            return (
+                "❌ Use '/settings recrange <min> <max>' "
+                "(multiples of 100 from 800 to 3500) or '/settings recrange auto'."
+            )
+
         if len(args) != 2:
             return (
                 "❌ Invalid command format.\n"
                 "Use /settings to see all options and usage."
             )
 
-        subcmd = args[0].lower()
         raw_val = args[1].strip()
 
         if subcmd == "target":
@@ -387,8 +423,74 @@ def _handle_settings_sync(chat_id: int, args: list[str]) -> str:
         return "❌ Unknown setting. Send /settings to see valid options."
 
 
-def _handle_recommend_sync(chat_id: int, tag: str | None) -> str:
-    """Recommend one unsolved Codeforces problem matching user settings and optional tag."""
+_RECOMMEND_USAGE = (
+    "Usage: /recommend [tag] [min-max]\n"
+    "Examples: /recommend dp, /recommend 1200-1500, /recommend dp 1200-1500 "
+    "(multiples of 100 from 800 to 3500, min <= max)."
+)
+
+
+def _looks_like_range_attempt(tokens: list[str]) -> bool:
+    """Return True if tokens resemble a malformed or out-of-bounds rating range."""
+    if not tokens:
+        return False
+    for tok in tokens:
+        if re.fullmatch(r"\d+", tok):
+            return True
+        if re.fullmatch(r"\d+(?:-\d*)+", tok) or re.fullmatch(r"-\d+", tok):
+            return True
+    joined = " ".join(tokens)
+    if re.search(r"\d+\s*-\s*\d+", joined):
+        return True
+    return False
+
+
+def _parse_recommend_args(
+    args: list[str] | None,
+) -> tuple[str | None, tuple[int, int] | None, str | None]:
+    """Parse optional tag and optional range in either order; return (tag, range, error_msg)."""
+    tokens = [part.strip() for part in " ".join(args or []).split() if part.strip()]
+    if not tokens:
+        return None, None, None
+
+    full_range = parse_range_text(" ".join(tokens))
+    if full_range is not None:
+        return None, full_range, None
+
+    for k in (3, 2, 1):
+        if len(tokens) > k:
+            if k == 3 and tokens[1] != "-":
+                pass
+            else:
+                pref_range = parse_range_text(" ".join(tokens[:k]))
+                if pref_range is not None:
+                    rest = tokens[k:]
+                    if _looks_like_range_attempt(rest):
+                        return None, None, _RECOMMEND_USAGE
+                    return " ".join(rest), pref_range, None
+
+            if k == 3 and tokens[-2] != "-":
+                pass
+            else:
+                suf_range = parse_range_text(" ".join(tokens[-k:]))
+                if suf_range is not None:
+                    rest = tokens[:-k]
+                    if _looks_like_range_attempt(rest):
+                        return None, None, _RECOMMEND_USAGE
+                    return " ".join(rest), suf_range, None
+
+    if _looks_like_range_attempt(tokens):
+        return None, None, _RECOMMEND_USAGE
+
+    return " ".join(tokens), None, None
+
+
+def _handle_recommend_sync(
+    chat_id: int,
+    tag: str | None,
+    rating_range: tuple[int, int] | None = None,
+) -> str:
+    """Recommend one unsolved Codeforces problem matching user settings and optional tag/range."""
     with SessionLocal() as db:
         user = db.get(User, chat_id)
         if user is None or not user.cf_handle:
@@ -407,7 +509,7 @@ def _handle_recommend_sync(chat_id: int, tag: str | None) -> str:
                     return f"❌ '{cleaned_tag}' isn't a known tag.\nExample tags: {sample}"
                 return f"❌ '{cleaned_tag}' isn't a known tag."
 
-        problem = recommend_problem(db, user, tag=cleaned_tag)
+        problem = recommend_problem(db, user, tag=cleaned_tag, rating_range=rating_range)
         if problem is None:
             return (
                 "😅 No matching unsolved problem found right now. "
@@ -673,9 +775,18 @@ async def recommend_command(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     if update.effective_chat is None or update.effective_message is None:
         return
     try:
-        tag = " ".join(context.args).strip() if context.args else None
+        tag, rating_range, parse_err = _parse_recommend_args(context.args)
+        if parse_err is not None:
+            await update.effective_message.reply_text(
+                f"❌ {html.escape(parse_err)}",
+                parse_mode=ParseMode.HTML,
+            )
+            return
         text, markup = await asyncio.to_thread(
-            _handle_recommend_ui_sync, update.effective_chat.id, tag
+            _handle_recommend_ui_sync,
+            update.effective_chat.id,
+            tag,
+            rating_range,
         )
         await update.effective_message.reply_text(
             text,

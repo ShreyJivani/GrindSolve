@@ -80,6 +80,8 @@ class User(Base):
     contest_alert_hour: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=True, server_default="true"
     )
+    recommend_min: Mapped[int | None] = mapped_column(Integer, nullable=True, default=None)
+    recommend_max: Mapped[int | None] = mapped_column(Integer, nullable=True, default=None)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         nullable=False,

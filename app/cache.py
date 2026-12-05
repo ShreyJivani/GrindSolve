@@ -118,9 +118,23 @@ def recommend_problem(
     db: Session,
     user: User,
     tag: str | None = None,
+    rating_range: tuple[int, int] | None = None,
+    widen: int = 0,
 ) -> dict[str, Any] | None:
-    """Pick an unsolved rated problem matching user's rating band and optional tag."""
-    low = user.min_rating if (user.min_rating is not None and user.min_rating > 0) else 800
+    """Pick an unsolved rated problem matching tag and Auto, saved custom, or one-off range."""
+    if rating_range is not None:
+        is_custom = True
+        eff_min = max(800, min(3500, int(rating_range[0])))
+        eff_max = max(eff_min, min(3500, int(rating_range[1])))
+    elif user.recommend_min is not None and user.recommend_max is not None:
+        is_custom = True
+        eff_min = max(800, min(3500, int(user.recommend_min)))
+        eff_max = max(eff_min, min(3500, int(user.recommend_max)))
+    else:
+        is_custom = False
+        low = user.min_rating if (user.min_rating is not None and user.min_rating > 0) else 800
+
+    widen_pts = max(0, int(widen))
     target_tag = tag.strip().lower() if tag and tag.strip() else None
 
     solved_keys = set(
@@ -131,15 +145,23 @@ def recommend_problem(
         )
     )
 
-    rated_problems = list(
-        db.scalars(
-            select(ProblemCache).where(
-                ProblemCache.rating.is_not(None),
-                ProblemCache.rating >= low,
-                ProblemCache.contest_id.is_not(None),
-            )
-        )
-    )
+    if is_custom:
+        query_min = max(800, eff_min - widen_pts)
+        query_max = min(3500, eff_max + widen_pts)
+        filters = [
+            ProblemCache.rating.is_not(None),
+            ProblemCache.rating >= query_min,
+            ProblemCache.rating <= query_max,
+            ProblemCache.contest_id.is_not(None),
+        ]
+    else:
+        filters = [
+            ProblemCache.rating.is_not(None),
+            ProblemCache.rating >= low,
+            ProblemCache.contest_id.is_not(None),
+        ]
+
+    rated_problems = list(db.scalars(select(ProblemCache).where(*filters)))
 
     candidates: list[ProblemCache] = []
     for prob in rated_problems:
@@ -154,13 +176,33 @@ def recommend_problem(
     if not candidates:
         return None
 
-    upper = min(low + 200, 3500)
     matches: list[ProblemCache] = []
-    while True:
-        matches = [c for c in candidates if c.rating is not None and c.rating <= upper]
-        if matches or upper >= 3500:
-            break
-        upper = min(upper + 200, 3500)
+    if is_custom:
+        if widen_pts <= 0:
+            matches = [
+                c for c in candidates if c.rating is not None and eff_min <= int(c.rating) <= eff_max
+            ]
+        else:
+            upper_limit = min(eff_max + widen_pts, 3500)
+            matches = [
+                c
+                for c in candidates
+                if c.rating is not None and eff_min <= int(c.rating) <= upper_limit
+            ]
+            if not matches:
+                lower_limit = max(800, eff_min - widen_pts)
+                matches = [
+                    c
+                    for c in candidates
+                    if c.rating is not None and lower_limit <= int(c.rating) <= upper_limit
+                ]
+    else:
+        upper = min(low + 200, 3500)
+        while True:
+            matches = [c for c in candidates if c.rating is not None and c.rating <= upper]
+            if matches or upper >= 3500:
+                break
+            upper = min(upper + 200, 3500)
 
     if not matches:
         return None

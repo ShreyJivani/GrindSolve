@@ -32,6 +32,18 @@ DAILY_TARGET_MAX = 10
 MIN_RATING_MIN = 800
 MIN_RATING_MAX = 3500
 RATING_PRESETS: list[int] = [0, 800, 1000, 1200, 1400, 1600, 1800, 2000]
+RECOMMEND_RANGE_MIN = 800
+RECOMMEND_RANGE_MAX = 3500
+RECOMMEND_STEP = 100
+RECOMMEND_PRESETS: list[tuple[int, int]] = [
+    (800, 1000),
+    (1000, 1200),
+    (1200, 1400),
+    (1400, 1600),
+    (1600, 1800),
+    (1800, 2000),
+    (2000, 2400),
+]
 _BUDDY_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}\Z")
 
 
@@ -285,6 +297,106 @@ def set_min_rating(db: Session | None, user: User, rating: int) -> tuple[bool, s
     if rating == 0:
         return True, "Minimum rating disabled (0)."
     return True, f"Minimum rating set to {rating}."
+
+
+def effective_recommend_bounds(user: User) -> tuple[int, int]:
+    """Return active (min, max) rating band: saved custom range or Auto (min_rating or 800, +200)."""
+    if user.recommend_min is not None and user.recommend_max is not None:
+        return int(user.recommend_min), int(user.recommend_max)
+    raw_low = user.min_rating if (user.min_rating is not None and user.min_rating > 0) else RECOMMEND_RANGE_MIN
+    clamped_low = max(RECOMMEND_RANGE_MIN, min(RECOMMEND_RANGE_MAX, int(raw_low)))
+    low = max(RECOMMEND_RANGE_MIN, (clamped_low // RECOMMEND_STEP) * RECOMMEND_STEP)
+    high = min(low + 200, RECOMMEND_RANGE_MAX)
+    return low, high
+
+
+def describe_recommend_range(user: User) -> str:
+    """Format user's saved recommendation range as 'Auto' or '<min>-<max>'."""
+    if user.recommend_min is None or user.recommend_max is None:
+        return "Auto"
+    return f"{int(user.recommend_min)}-{int(user.recommend_max)}"
+
+
+def _validate_recommend_bounds(min_rating: Any, max_rating: Any) -> tuple[bool, str]:
+    """Validate that min_rating and max_rating are multiples of 100 within 800..3500 and min <= max."""
+    if not _is_strict_int(min_rating) or not _is_strict_int(max_rating):
+        return False, "Recommendation min and max must be whole numbers."
+    if min_rating < RECOMMEND_RANGE_MIN or min_rating > RECOMMEND_RANGE_MAX:
+        return (
+            False,
+            f"Minimum rating must be between {RECOMMEND_RANGE_MIN} and {RECOMMEND_RANGE_MAX}.",
+        )
+    if max_rating < RECOMMEND_RANGE_MIN or max_rating > RECOMMEND_RANGE_MAX:
+        return (
+            False,
+            f"Maximum rating must be between {RECOMMEND_RANGE_MIN} and {RECOMMEND_RANGE_MAX}.",
+        )
+    if min_rating % RECOMMEND_STEP != 0 or max_rating % RECOMMEND_STEP != 0:
+        return False, "Recommendation ratings must be multiples of 100."
+    if max_rating < min_rating:
+        return False, f"Minimum rating ({min_rating}) cannot be higher than maximum ({max_rating})."
+    return True, ""
+
+
+def parse_range_text(raw: str) -> tuple[int, int] | None:
+    """Parse '1200-1500', '1200 - 1500', or '1200 1500' into validated (min, max) or None."""
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    m = re.fullmatch(r"(\d+)\s*-\s*(\d+)", text) or re.fullmatch(r"(\d+)\s+(\d+)", text)
+    if not m:
+        return None
+    lo, hi = int(m.group(1)), int(m.group(2))
+    ok, _ = _validate_recommend_bounds(lo, hi)
+    if not ok:
+        return None
+    return lo, hi
+
+
+def set_recommend_range(
+    db: Session | None,
+    user: User,
+    min_rating: int,
+    max_rating: int,
+) -> tuple[bool, str]:
+    """Persist a custom recommendation range [min_rating, max_rating] after validation."""
+    ok, err = _validate_recommend_bounds(min_rating, max_rating)
+    if not ok:
+        return False, err
+    user.recommend_min = int(min_rating)
+    user.recommend_max = int(max_rating)
+    _commit(db)
+    return True, f"Recommendation range set to {int(min_rating)}-{int(max_rating)}."
+
+
+def set_recommend_auto(db: Session | None, user: User) -> tuple[bool, str]:
+    """Reset recommendation range to Auto mode (recommend_min/max = NULL)."""
+    user.recommend_min = None
+    user.recommend_max = None
+    _commit(db)
+    return True, "Recommendation range set to Auto."
+
+
+def step_recommend_min(db: Session | None, user: User, delta: int) -> tuple[bool, str]:
+    """Adjust recommendation min by delta (starting from effective Auto band if currently Auto)."""
+    if not _is_strict_int(delta) or delta == 0:
+        return False, "Rating step must be a non-zero whole number."
+    cur_min, cur_max = effective_recommend_bounds(user)
+    new_min = cur_min + delta
+    if new_min > cur_max:
+        return False, f"Minimum rating cannot exceed maximum ({cur_max})."
+    return set_recommend_range(db, user, new_min, cur_max)
+
+
+def step_recommend_max(db: Session | None, user: User, delta: int) -> tuple[bool, str]:
+    """Adjust recommendation max by delta (starting from effective Auto band if currently Auto)."""
+    if not _is_strict_int(delta) or delta == 0:
+        return False, "Rating step must be a non-zero whole number."
+    cur_min, cur_max = effective_recommend_bounds(user)
+    new_max = cur_max + delta
+    if new_max < cur_min:
+        return False, f"Maximum rating cannot be below minimum ({cur_min})."
+    return set_recommend_range(db, user, cur_min, new_max)
 
 
 def set_count_repeats(db: Session | None, user: User, enabled: bool) -> tuple[bool, str]:
