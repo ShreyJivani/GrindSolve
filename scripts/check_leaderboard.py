@@ -1,7 +1,7 @@
 """Tests for get_leaderboard and /leaderboard against Neon PostgreSQL."""
 
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import date, datetime
 import json
 from pathlib import Path
 import sys
@@ -16,10 +16,14 @@ from sqlalchemy import delete, update
 from sqlalchemy.orm import Session
 
 import app.bot as bot
-from app.database import engine, init_db
+from app.database import SessionLocal, engine, init_db
 from app.leaderboard import get_leaderboard
 from app.models import DailyLog, SolvedProblem, User
-from app.timeutils import IST, today_ist
+from app.timeutils import IST
+from scripts._test_lock import test_lock
+from scripts.cleanup_test_data import cleanup_throwaway_data
+
+FAKE_TODAY = date(2026, 12, 15)
 
 MAIN_CHAT_IDS = [999999990, 999999991, 999999992, 999999993]
 EXTRA_CHAT_IDS = list(range(999999981, 999999989))
@@ -31,9 +35,8 @@ def _assert_no_chat_ids(payload_text: str, chat_ids: list[int]) -> None:
         assert str(cid) not in payload_text, f"Found chat_id {cid} in output: {payload_text}"
 
 
-def main() -> int:
-    init_db()
-    today = today_ist()
+def _main() -> int:
+    today = FAKE_TODAY
     solved_dt = datetime.combine(today, datetime.min.time(), tzinfo=IST)
 
     # Run inside a rolled-back outer transaction with savepoints so real users stay untouched.
@@ -146,6 +149,19 @@ def main() -> int:
 
     print("ALL LEADERBOARD CHECKS PASSED")
     return 0
+
+
+def main() -> int:
+    with test_lock():
+        init_db()
+        with SessionLocal() as clean_db:
+            cleanup_throwaway_data(clean_db, verbose=False)
+        try:
+            with patch("app.leaderboard.today_ist", return_value=FAKE_TODAY):
+                return _main()
+        finally:
+            with SessionLocal() as clean_db:
+                cleanup_throwaway_data(clean_db, verbose=False)
 
 
 if __name__ == "__main__":

@@ -16,19 +16,12 @@ from app.database import SessionLocal, init_db
 from app.models import DailyLog, SolvedProblem, User
 from app.tick import run_tick
 from app.timeutils import IST
+from scripts._test_lock import test_lock
+from scripts.cleanup_test_data import cleanup_throwaway_data
 
 TEST_CHAT_ID = 999999997
 FAIL_USER_CHAT_ID = 999999996
 BUDDY_CHAT_ID = 888888888
-
-
-def _cleanup(db) -> None:
-    db.rollback()
-    for cid in (TEST_CHAT_ID, FAIL_USER_CHAT_ID):
-        db.execute(delete(SolvedProblem).where(SolvedProblem.telegram_chat_id == cid))
-        db.execute(delete(DailyLog).where(DailyLog.telegram_chat_id == cid))
-        db.execute(delete(User).where(User.telegram_chat_id == cid))
-    db.commit()
 
 
 def _get_log(db, chat_id: int, day: date) -> DailyLog | None:
@@ -40,14 +33,14 @@ def _get_log(db, chat_id: int, day: date) -> DailyLog | None:
     )
 
 
-def main() -> int:
+def _main() -> int:
     init_db()
     day1 = date(2026, 12, 10)
     day2 = date(2026, 12, 11)
 
     with SessionLocal() as db:
         try:
-            _cleanup(db)
+            cleanup_throwaway_data(db, verbose=False)
 
             user = User(
                 telegram_chat_id=TEST_CHAT_ID,
@@ -78,7 +71,11 @@ def main() -> int:
 
             sent: list[tuple[int, str]] = []
 
-            with patch("app.tick._get_active_users", side_effect=only_test_users):
+            with (
+                patch("app.tick._get_active_users", side_effect=only_test_users),
+                patch("app.tick.fetch_upcoming_contests", return_value=[]),
+                patch("app.tick.cache_needs_sync", return_value=False),
+            ):
                 # 1. Failed send at 18:00 does NOT set last_reminded_at
                 def send_fail(chat_id, text):
                     sent.append((chat_id, text))
@@ -306,11 +303,110 @@ def main() -> int:
                     )
                 assert s["users_polled"] == 0 and sent == []
 
+                # 9. reminders_enabled=False: no reminders/final call, BUT Done and MISSED+buddy still send
+                day3 = date(2026, 12, 12)
+                day4 = date(2026, 12, 13)
+                log2 = _get_log(db, TEST_CHAT_ID, day2)
+                if log2 is not None:
+                    log2.status = "COMPLETED"
+                user.is_active = True
+                user.reminders_enabled = False
+                user.final_call_enabled = True
+                user.reminder_start_minute = 1080
+                user.final_call_minute = 1320
+                user.current_streak = 2
+                db.commit()
+
+                sent.clear()
+                with (
+                    patch("app.poller.fetch_recent_submissions", return_value=[]),
+                    patch("app.tick.send_message", side_effect=send_ok),
+                ):
+                    run_tick(db, now_ist=datetime(2026, 12, 12, 19, 0, tzinfo=IST), dry_run_messages=False)
+                    run_tick(db, now_ist=datetime(2026, 12, 12, 22, 0, tzinfo=IST), dry_run_messages=False)
+                assert sent == [], sent
+
+                # Done message still fires
+                solve_day3_ts = int(datetime(2026, 12, 12, 22, 30, tzinfo=IST).timestamp())
+                solve_day3 = [
+                    {
+                        "verdict": "OK",
+                        "creationTimeSeconds": solve_day3_ts,
+                        "problem": {"contestId": 2002, "index": "A", "name": "StillDone", "rating": 900, "tags": []},
+                    }
+                ]
+                with (
+                    patch("app.poller.fetch_recent_submissions", return_value=solve_day3),
+                    patch("app.tick.send_message", side_effect=send_ok),
+                ):
+                    s = run_tick(db, now_ist=datetime(2026, 12, 12, 22, 35, tzinfo=IST), dry_run_messages=False)
+                assert s["completed_today"] == 1
+                assert sent == [(TEST_CHAT_ID, "✅ Done for today! Streak: 3 🔥")], sent
+
+                # MISSED + buddy alert still fire on rollover when reminders_enabled=False
+                sent.clear()
+                log3 = _get_log(db, TEST_CHAT_ID, day3)
+                assert log3 is not None
+                log3.status = "FINAL_CALL"
+                log3.problems_solved_count = 0
+                db.execute(delete(SolvedProblem).where(SolvedProblem.telegram_chat_id == TEST_CHAT_ID))
+                db.commit()
+                with (
+                    patch("app.poller.fetch_recent_submissions", return_value=[]),
+                    patch("app.tick.send_message", side_effect=send_ok),
+                ):
+                    s = run_tick(db, now_ist=datetime(2026, 12, 13, 0, 5, tzinfo=IST), dry_run_messages=False)
+                assert s["newly_missed"] == 1
+                assert {cid for cid, _ in sent} == {TEST_CHAT_ID, BUDDY_CHAT_ID}
+
+                # 10. final_call_enabled=False sends regular reminder instead of Final call at 22:00
+                sent.clear()
+                user.reminders_enabled = True
+                user.final_call_enabled = False
+                user.reminder_start_minute = 1080
+                user.reminder_interval_minutes = 60
+                db.commit()
+                log4 = _get_log(db, TEST_CHAT_ID, day4)
+                assert log4 is not None
+                log4.last_reminded_at = datetime(2026, 12, 13, 21, 0, tzinfo=IST)
+                db.commit()
+                with (
+                    patch("app.poller.fetch_recent_submissions", return_value=[]),
+                    patch("app.tick.send_message", side_effect=send_ok),
+                ):
+                    s = run_tick(db, now_ist=datetime(2026, 12, 13, 22, 0, tzinfo=IST), dry_run_messages=False)
+                assert s["final_calls_due"] == 0 and s["reminders_due"] == 1
+                assert len(sent) == 1 and sent[0][1].startswith("⏰")
+
+                # 11. reminder_start=20:00 + interval=30m skips 19:00 and sends at 20:00 and 20:30
+                sent.clear()
+                day5 = date(2026, 12, 14)
+                log4.status = "COMPLETED"
+                user.reminder_start_minute = 1200
+                user.reminder_interval_minutes = 30
+                user.final_call_enabled = True
+                db.commit()
+                with (
+                    patch("app.poller.fetch_recent_submissions", return_value=[]),
+                    patch("app.tick.send_message", side_effect=send_ok),
+                ):
+                    run_tick(db, now_ist=datetime(2026, 12, 14, 19, 0, tzinfo=IST), dry_run_messages=False)
+                    assert sent == []
+                    run_tick(db, now_ist=datetime(2026, 12, 14, 20, 0, tzinfo=IST), dry_run_messages=False)
+                    assert len(sent) == 1
+                    run_tick(db, now_ist=datetime(2026, 12, 14, 20, 30, tzinfo=IST), dry_run_messages=False)
+                    assert len(sent) == 2
+
             print("ALL MESSAGE CHECKS PASSED")
         finally:
-            _cleanup(db)
+            cleanup_throwaway_data(db, verbose=False)
 
     return 0
+
+
+def main() -> int:
+    with test_lock():
+        return _main()
 
 
 if __name__ == "__main__":

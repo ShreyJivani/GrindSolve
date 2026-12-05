@@ -2,6 +2,7 @@
 
 from datetime import date, datetime
 import logging
+import re
 import threading
 import time
 from typing import Any, Literal
@@ -175,8 +176,29 @@ def fetch_problemset() -> list[dict[str, Any]] | None:
     return merged
 
 
+_DIV_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("1", re.compile(r"div\.?\s*1\b", re.IGNORECASE)),
+    ("2", re.compile(r"div\.?\s*2\b", re.IGNORECASE)),
+    ("3", re.compile(r"div\.?\s*3\b", re.IGNORECASE)),
+    ("4", re.compile(r"div\.?\s*4\b", re.IGNORECASE)),
+)
+
+
+def classify_contest(name: str) -> set[str]:
+    """Classify a Codeforces contest name into normalized division tokens."""
+    divs: set[str] = set()
+    for token, pattern in _DIV_PATTERNS:
+        if pattern.search(name):
+            divs.add(token)
+    if "educational" in name.lower():
+        divs.add("edu")
+    if not divs:
+        divs.add("other")
+    return divs
+
+
 def fetch_upcoming_contests() -> list[dict[str, Any]] | None:
-    """Fetch upcoming Div. 3 / Div. 4 Codeforces contests sorted by IST start time."""
+    """Fetch all upcoming Codeforces contests sorted by IST start time with classified divs."""
     ok, data = _cf_get("contest.list", {"gym": "false"})
     if not ok or not isinstance(data, list):
         return None
@@ -189,10 +211,6 @@ def fetch_upcoming_contests() -> list[dict[str, Any]] | None:
             continue
 
         name = str(item.get("name") or "")
-        name_lower = name.lower()
-        if "div. 3" not in name_lower and "div. 4" not in name_lower:
-            continue
-
         contest_id = item.get("id")
         start_ts = item.get("startTimeSeconds")
         if not isinstance(contest_id, int) or isinstance(contest_id, bool):
@@ -213,6 +231,7 @@ def fetch_upcoming_contests() -> list[dict[str, Any]] | None:
                 "name": name,
                 "start": datetime.fromtimestamp(start_ts, tz=IST),
                 "duration_minutes": duration_minutes,
+                "divs": classify_contest(name),
             }
         )
 

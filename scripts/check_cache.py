@@ -16,10 +16,12 @@ from sqlalchemy.orm import Session
 
 import app.bot as bot
 from app.cache import cache_needs_sync, known_tags, recommend_problem, sync_problems_cache
-from app.database import engine, init_db
+from app.database import SessionLocal, engine, init_db
 from app.models import ProblemCache, SolvedProblem, User
 from app.tick import run_tick
 from app.timeutils import IST
+from scripts._test_lock import test_lock
+from scripts.cleanup_test_data import cleanup_throwaway_data
 
 TEST_CHAT_ID = 999999996
 
@@ -74,9 +76,7 @@ def _sample_problems() -> list[dict]:
     ]
 
 
-def main() -> int:
-    init_db()
-
+def _main() -> int:
     # Run inside a rolled-back outer Neon transaction with savepoints so real cache data stays untouched.
     with engine.connect() as conn:
         outer_tx = conn.begin()
@@ -200,6 +200,18 @@ def main() -> int:
 
     print("ALL CACHE CHECKS PASSED")
     return 0
+
+
+def main() -> int:
+    with test_lock():
+        init_db()
+        with SessionLocal() as clean_db:
+            cleanup_throwaway_data(clean_db, verbose=False)
+        try:
+            return _main()
+        finally:
+            with SessionLocal() as clean_db:
+                cleanup_throwaway_data(clean_db, verbose=False)
 
 
 if __name__ == "__main__":

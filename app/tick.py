@@ -12,13 +12,7 @@ from app.cache import cache_needs_sync, sync_problems_cache
 from app.codeforces import fetch_upcoming_contests
 from app.contests import run_contest_alerts
 
-from app.config import (
-    FINAL_CALL_HOUR_IST,
-    REMINDER_INTERVAL_MINUTES,
-    REMINDER_START_HOUR_IST,
-    ROLLOVER_HOUR_IST,
-    ROLLOVER_MINUTE_IST,
-)
+from app.config import ROLLOVER_HOUR_IST, ROLLOVER_MINUTE_IST
 from app.models import DailyLog, User
 from app.poller import poll_user
 from app.telegram_send import send_message
@@ -192,7 +186,7 @@ def run_tick(
             continue
         today_candidates.append(user)
 
-    reminder_interval = timedelta(minutes=REMINDER_INTERVAL_MINUTES)
+    now_minutes = current_ist.hour * 60 + current_ist.minute
 
     for idx, user in enumerate(today_candidates):
         try:
@@ -220,28 +214,35 @@ def run_tick(
                 if today_log is not None and today_log.status not in ("COMPLETED", "MISSED"):
                     goal = user.daily_target if user.daily_target > 0 else 1
                     time_left = _time_left_until_midnight(current_ist)
+                    start_minute = int(user.reminder_start_minute)
+                    final_minute = int(user.final_call_minute)
+                    reminder_interval = timedelta(minutes=int(user.reminder_interval_minutes))
 
-                    if current_ist.hour >= FINAL_CALL_HOUR_IST:
+                    if user.final_call_enabled and now_minutes >= final_minute:
                         if today_log.status != "FINAL_CALL":
-                            final_text = (
-                                f"🚨 Final call! You've solved {today_log.problems_solved_count} "
-                                f"of {goal} today.\n"
-                                f"Only {time_left} left before midnight IST — protect your "
-                                f"{user.current_streak}-day streak!"
-                            )
-                            send_res = _send_to_user(db, user, final_text, dry_run_messages)
-                            if send_res == "ok":
+                            if user.reminders_enabled:
+                                final_text = (
+                                    f"🚨 Final call! You've solved {today_log.problems_solved_count} "
+                                    f"of {goal} today.\n"
+                                    f"Only {time_left} left before midnight IST — protect your "
+                                    f"{user.current_streak}-day streak!"
+                                )
+                                send_res = _send_to_user(db, user, final_text, dry_run_messages)
+                                if send_res == "ok":
+                                    today_log.status = "FINAL_CALL"
+                                    db.commit()
+                                    final_calls_due += 1
+                            else:
                                 today_log.status = "FINAL_CALL"
                                 db.commit()
-                                final_calls_due += 1
-                    elif current_ist.hour >= REMINDER_START_HOUR_IST:
+                    elif now_minutes >= start_minute:
                         due = (
                             today_log.last_reminded_at is None
                             or (current_ist - _to_ist(today_log.last_reminded_at))
                             >= reminder_interval
                         )
                         today_log.status = "REMINDING"
-                        if due:
+                        if due and user.reminders_enabled:
                             reminder_text = (
                                 f"⏰ You haven't solved today's Codeforces problem yet "
                                 f"({today_log.problems_solved_count} of {goal}).\n"

@@ -9,12 +9,14 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from sqlalchemy import delete, func, select
+from sqlalchemy import func, select
 
 from app.database import SessionLocal, init_db
 from app.models import DailyLog, SolvedProblem, User
 from app.poller import poll_user, seed_history
 from app.timeutils import today_ist
+from scripts._test_lock import test_lock
+from scripts.cleanup_test_data import cleanup_throwaway_data
 
 TEST_CHAT_ID = 999999999
 
@@ -73,13 +75,13 @@ def print_poll_state(db, user: User, label: str, result: str) -> None:
 
 
 def main() -> int:
-    args = parse_args()
-    init_db()
+    with test_lock():
+        args = parse_args()
+        init_db()
 
-    with SessionLocal() as db:
-        try:
-            user = db.get(User, TEST_CHAT_ID)
-            if user is None:
+        with SessionLocal() as db:
+            try:
+                cleanup_throwaway_data(db, verbose=False)
                 user = User(
                     telegram_chat_id=TEST_CHAT_ID,
                     cf_handle=args.cf_handle,
@@ -89,40 +91,29 @@ def main() -> int:
                     count_attempts=args.attempts,
                 )
                 db.add(user)
-            else:
-                user.cf_handle = args.cf_handle
-                user.is_active = True
-                user.count_repeats = args.repeats
-                user.count_attempts = args.attempts
-                if args.min_rating is not None:
-                    user.min_rating = args.min_rating
-            db.commit()
-            db.refresh(user)
-
-            if not args.skip_seed:
-                seeded = seed_history(db, user)
-                count = db.scalar(
-                    select(func.count())
-                    .select_from(SolvedProblem)
-                    .where(SolvedProblem.telegram_chat_id == TEST_CHAT_ID)
-                )
-                print(f"seed_history -> {seeded} | solved_problems rows={count}")
-
-            res1 = poll_user(db, user)
-            print_poll_state(db, user, "poll 1", res1)
-
-            res2 = poll_user(db, user)
-            print_poll_state(db, user, "poll 2", res2)
-        finally:
-            if args.cleanup:
-                db.rollback()
-                db.execute(delete(SolvedProblem).where(SolvedProblem.telegram_chat_id == TEST_CHAT_ID))
-                db.execute(delete(DailyLog).where(DailyLog.telegram_chat_id == TEST_CHAT_ID))
-                db.execute(delete(User).where(User.telegram_chat_id == TEST_CHAT_ID))
                 db.commit()
-                print(f"Cleaned up test user {TEST_CHAT_ID} and related rows.")
+                db.refresh(user)
 
-    return 0
+                if not args.skip_seed:
+                    seeded = seed_history(db, user)
+                    count = db.scalar(
+                        select(func.count())
+                        .select_from(SolvedProblem)
+                        .where(SolvedProblem.telegram_chat_id == TEST_CHAT_ID)
+                    )
+                    print(f"seed_history -> {seeded} | solved_problems rows={count}")
+
+                res1 = poll_user(db, user)
+                print_poll_state(db, user, "poll 1", res1)
+
+                res2 = poll_user(db, user)
+                print_poll_state(db, user, "poll 2", res2)
+            finally:
+                cleanup_throwaway_data(db, verbose=False)
+                if args.cleanup:
+                    print(f"Cleaned up test user {TEST_CHAT_ID} and related rows.")
+
+        return 0
 
 
 if __name__ == "__main__":

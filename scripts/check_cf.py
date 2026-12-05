@@ -15,6 +15,7 @@ from app.codeforces import (
     verify_handle,
 )
 from app.timeutils import IST
+from scripts._test_lock import test_lock
 
 
 def main() -> int:
@@ -70,4 +71,5 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    with test_lock():
+        raise SystemExit(main())

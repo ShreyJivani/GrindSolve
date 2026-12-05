@@ -1,6 +1,6 @@
 """Tests for app/stats.py and GET /api/stats/{cf_handle} against Neon PostgreSQL."""
 
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 import sys
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -11,29 +11,24 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from fastapi.testclient import TestClient
-from sqlalchemy import delete
 
 import app.main as main_mod
 from app.database import SessionLocal, init_db
 from app.models import DailyLog, SolvedProblem, User
 from app.stats import get_stats
-from app.timeutils import IST, today_ist
+from app.timeutils import IST
+from scripts._test_lock import test_lock
+from scripts.cleanup_test_data import cleanup_throwaway_data
+
+FAKE_TODAY = date(2026, 12, 15)
 
 TEST_CHAT_ID = 999999989
 BUDDY_CHAT_ID = 777666555
 
 
-def _cleanup(db) -> None:
-    db.rollback()
-    db.execute(delete(SolvedProblem).where(SolvedProblem.telegram_chat_id == TEST_CHAT_ID))
-    db.execute(delete(DailyLog).where(DailyLog.telegram_chat_id == TEST_CHAT_ID))
-    db.execute(delete(User).where(User.telegram_chat_id == TEST_CHAT_ID))
-    db.commit()
-
-
-def main() -> int:
+def _main() -> int:
     init_db()
-    today = today_ist()
+    today = FAKE_TODAY
     yesterday = today - timedelta(days=1)
     three_days_ago = today - timedelta(days=3)
     five_days_ago = today - timedelta(days=5)
@@ -41,7 +36,7 @@ def main() -> int:
 
     with SessionLocal() as db:
         try:
-            _cleanup(db)
+            cleanup_throwaway_data(db, verbose=False)
 
             user = User(
                 telegram_chat_id=TEST_CHAT_ID,
@@ -140,6 +135,7 @@ def main() -> int:
             with (
                 patch("app.main.build_application", return_value=fake_tg_app),
                 patch("app.main.get_stats", wraps=get_stats) as spy_stats,
+                patch("app.stats.today_ist", return_value=FAKE_TODAY),
             ):
                 with TestClient(main_mod.app) as client:
                     # 1. Valid request & case-insensitive handle
@@ -228,9 +224,14 @@ def main() -> int:
             print("ALL STATS CHECKS PASSED")
         finally:
             main_mod._stats_cache.clear()
-            _cleanup(db)
+            cleanup_throwaway_data(db, verbose=False)
 
     return 0
+
+
+def main() -> int:
+    with test_lock():
+        return _main()
 
 
 if __name__ == "__main__":

@@ -10,7 +10,7 @@ from telegram.ext import Application, CommandHandler, ContextTypes
 from telegram.request import HTTPXRequest
 
 from app.cache import known_tags, recommend_problem
-from app.codeforces import fetch_upcoming_contests, verify_handle
+from app.codeforces import classify_contest, fetch_upcoming_contests, verify_handle
 from app.config import settings
 from app.contests import format_duration
 from app.database import SessionLocal
@@ -19,6 +19,13 @@ from app.models import DailyLog, ProblemCache, SolvedProblem, User
 from app.poller import poll_user, seed_history
 from app.streak_backfill import backfill_streak
 from app.timeutils import today_ist
+from app.user_settings import (
+    describe_interval,
+    format_contest_divs,
+    format_minute,
+    get_settings,
+    parse_contest_divs,
+)
 
 logger = logging.getLogger(__name__)
 # Suppress httpx/httpcore INFO logs so Telegram bot token URLs are never printed.
@@ -162,13 +169,32 @@ def _format_settings(user: User) -> str:
     repeats = "on" if user.count_repeats else "off"
     attempts = "on" if user.count_attempts else "off"
 
+    s = get_settings(user)
+    rem_state = "on" if s["reminders_enabled"] else "off"
+    rem_start = format_minute(s["reminder_start_minute"])
+    rem_interval = describe_interval(s["reminder_interval_minutes"])
+    fc_time = format_minute(s["final_call_minute"])
+    fc_state = f"on ({fc_time} IST)" if s["final_call_enabled"] else f"off ({fc_time} IST)"
+
+    ca_state = "on" if s["contest_alerts_enabled"] else "off"
+    ca_divs = format_contest_divs(s["contest_divs"])
+    timing_parts = []
+    if s["contest_alert_day"]:
+        timing_parts.append("1 day before")
+    if s["contest_alert_hour"]:
+        timing_parts.append("1 hour before")
+    ca_timing = ", ".join(timing_parts) if timing_parts else "none"
+
     return (
         f"⚙️ Settings for {user.cf_handle}:\n"
         f"• Daily target: {user.daily_target}\n"
         f"• Minimum rating: {min_rating}\n"
         f"• Buddy chat ID: {buddy}\n"
         f"• Count repeats: {repeats}\n"
-        f"• Count attempts: {attempts}\n\n"
+        f"• Count attempts: {attempts}\n"
+        f"• Reminders: {rem_state} ({rem_start} IST, {rem_interval})\n"
+        f"• Final call: {fc_state}\n"
+        f"• Contest alerts: {ca_state} ({ca_divs}; {ca_timing})\n\n"
         "Update with:\n"
         "/settings target <1-10>\n"
         "/settings minrating <0 or 800-3500>\n"
@@ -292,16 +318,42 @@ def _handle_recommend_sync(chat_id: int, tag: str | None) -> str:
         )
 
 
-def _handle_contests_sync() -> str:
-    """Fetch upcoming Div. 3 / Div. 4 contests and format up to 5 entries."""
+def _handle_contests_sync(chat_id: int | None = None, show_all: bool = False) -> str:
+    """Fetch upcoming Codeforces contests and format up to 5 matching the user's divisions."""
     contests = fetch_upcoming_contests()
     if contests is None:
         return "⚠️ Codeforces couldn't be reached right now. Please try again in a minute."
-    if not contests:
-        return "📅 There are no upcoming Div. 3 or Div. 4 contests listed right now."
 
-    lines = ["🏆 Upcoming Div. 3 / Div. 4 contests:"]
-    for c in contests[:5]:
+    if show_all:
+        filtered = contests
+        if not filtered:
+            return "📅 There are no upcoming Codeforces contests listed right now."
+        lines = ["🏆 Upcoming Codeforces contests (all):"]
+    else:
+        user_divs = ["3", "4"]
+        if chat_id is not None:
+            with SessionLocal() as db:
+                user = db.get(User, chat_id)
+                if user is not None:
+                    parsed = parse_contest_divs(user.contest_divs)
+                    if parsed:
+                        user_divs = parsed
+
+        wanted = set(user_divs)
+        filtered = [
+            c
+            for c in contests
+            if (c.get("divs") or classify_contest(str(c.get("name") or ""))) & wanted
+        ]
+        divs_label = format_contest_divs(user_divs)
+        if not filtered:
+            return (
+                f"📅 There are no upcoming {divs_label} contests listed right now.\n"
+                "Use /contests all to see all upcoming contests."
+            )
+        lines = [f"🏆 Upcoming {divs_label} contests:"]
+
+    for c in filtered[:5]:
         start_str = c["start"].strftime("%a, %d %b, %I:%M %p IST")
         dur_str = format_duration(int(c.get("duration_minutes") or 0))
         link = f"https://codeforces.com/contest/{c['id']}"
@@ -432,8 +484,13 @@ async def recommend_command(update: Update, context: ContextTypes.DEFAULT_TYPE) 
 async def contests_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if update.effective_chat is None or update.effective_message is None:
         return
+    args = [arg.strip().lower() for arg in (context.args or []) if arg.strip()]
+    if args and args != ["all"]:
+        await update.effective_message.reply_text("Usage: /contests or /contests all")
+        return
+    show_all = args == ["all"]
     try:
-        reply = await asyncio.to_thread(_handle_contests_sync)
+        reply = await asyncio.to_thread(_handle_contests_sync, update.effective_chat.id, show_all)
         await update.effective_message.reply_text(reply)
     except Exception:
         logger.exception("Unhandled error in /contests for chat_id=%s", update.effective_chat.id)

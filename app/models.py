@@ -53,6 +53,33 @@ class User(Base):
     count_attempts: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=False, server_default="false"
     )
+    reminders_enabled: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=True, server_default="true"
+    )
+    reminder_start_minute: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=1080, server_default="1080"
+    )
+    reminder_interval_minutes: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=60, server_default="60"
+    )
+    final_call_enabled: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=True, server_default="true"
+    )
+    final_call_minute: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=1320, server_default="1320"
+    )
+    contest_alerts_enabled: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=True, server_default="true"
+    )
+    contest_divs: Mapped[str] = mapped_column(
+        String, nullable=False, default="3,4", server_default="3,4"
+    )
+    contest_alert_day: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=True, server_default="true"
+    )
+    contest_alert_hour: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=True, server_default="true"
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         nullable=False,
@@ -152,16 +179,22 @@ class ProblemCache(Base):
 
 
 class ContestAlert(Base):
-    """Tracks sent Div. 3 / Div. 4 contest alerts so each kind is sent at most once."""
+    """Tracks sent contest alerts per user (or legacy global NULL chat_id)."""
 
     __tablename__ = "contest_alerts"
     __table_args__ = (
-        UniqueConstraint("contest_id", "kind", name="uq_contest_alerts_contest_kind"),
+        UniqueConstraint(
+            "contest_id",
+            "kind",
+            "chat_id",
+            name="uq_contest_alerts_contest_kind_chat",
+        ),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     contest_id: Mapped[int] = mapped_column(Integer, nullable=False)
     kind: Mapped[str] = mapped_column(String(16), nullable=False)
+    chat_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     sent_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         nullable=False,

@@ -1,4 +1,4 @@
-"""Upcoming Div. 3 / Div. 4 Codeforces contest alerts and formatting."""
+"""Per-user upcoming Codeforces contest alerts and formatting."""
 
 from datetime import datetime, timedelta
 import logging
@@ -8,10 +8,11 @@ from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session
 
-from app.codeforces import fetch_upcoming_contests
+from app.codeforces import classify_contest, fetch_upcoming_contests
 from app.models import ContestAlert, User
 from app.telegram_send import send_message
 from app.timeutils import IST, now_ist as current_now_ist
+from app.user_settings import parse_contest_divs
 
 logger = logging.getLogger(__name__)
 
@@ -49,12 +50,18 @@ def contest_alerts_due(
     contests: list[dict[str, Any]],
     now_ist: datetime,
 ) -> list[tuple[dict[str, Any], str]]:
-    """Return (contest, kind) pairs due now that have not yet been recorded in contest_alerts."""
+    """Return (contest, kind) pairs due now without a legacy global contest_alerts row."""
     if not contests:
         return []
 
     current_ist = _to_ist(now_ist)
-    sent_pairs = set(db.execute(select(ContestAlert.contest_id, ContestAlert.kind)).all())
+    legacy_sent_pairs = set(
+        db.execute(
+            select(ContestAlert.contest_id, ContestAlert.kind).where(
+                ContestAlert.chat_id.is_(None)
+            )
+        ).all()
+    )
 
     due: list[tuple[dict[str, Any], str]] = []
     for contest in contests:
@@ -70,7 +77,7 @@ def contest_alerts_due(
         else:
             continue
 
-        if (contest["id"], kind) in sent_pairs:
+        if (contest["id"], kind) in legacy_sent_pairs:
             continue
         due.append((contest, kind))
 
@@ -115,15 +122,29 @@ def format_contest_message(
     )
 
 
-def _record_contest_alert(db: Session, contest_id: int, kind: str, sent_at: datetime) -> None:
-    """Insert a contest_alerts row idempotently."""
+def _record_contest_alert(
+    db: Session,
+    contest_id: int,
+    kind: str,
+    chat_id: int,
+    sent_at: datetime,
+) -> None:
+    """Insert a per-user contest_alerts row idempotently."""
     stmt = (
         pg_insert(ContestAlert)
-        .values(contest_id=contest_id, kind=kind, sent_at=sent_at)
-        .on_conflict_do_nothing(constraint="uq_contest_alerts_contest_kind")
+        .values(contest_id=contest_id, kind=kind, chat_id=chat_id, sent_at=sent_at)
+        .on_conflict_do_nothing(constraint="uq_contest_alerts_contest_kind_chat")
     )
     db.execute(stmt)
     db.commit()
+
+
+def _contest_divs(contest: dict[str, Any]) -> set[str]:
+    """Return normalized division tokens for a contest dict."""
+    divs = contest.get("divs")
+    if isinstance(divs, (set, list, tuple)) and divs:
+        return {str(d).strip().lower() for d in divs if str(d).strip()}
+    return classify_contest(str(contest.get("name") or ""))
 
 
 def run_contest_alerts(
@@ -131,7 +152,7 @@ def run_contest_alerts(
     now_ist: datetime | None = None,
     contests: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Send due Div. 3 / Div. 4 contest alerts outside quiet hours (23:00-07:00 IST)."""
+    """Send per-user due contest alerts outside quiet hours (23:00-07:00 IST)."""
     current_ist = current_now_ist() if now_ist is None else _to_ist(now_ist)
 
     # Quiet hours: between 23:00 and 07:00 IST, send nothing and record nothing.
@@ -148,16 +169,41 @@ def run_contest_alerts(
         return {"checked": len(contests), "sent_to": 0, "skipped": None}
 
     active_users = _get_active_users(db)
+    due_contest_ids = {c["id"] for c, _ in due}
+    existing_rows = db.execute(
+        select(ContestAlert.contest_id, ContestAlert.kind, ContestAlert.chat_id).where(
+            ContestAlert.contest_id.in_(due_contest_ids)
+        )
+    ).all()
+    legacy_sent = {(cid, k) for cid, k, cid_chat in existing_rows if cid_chat is None}
+    user_sent = {(cid, k, cid_chat) for cid, k, cid_chat in existing_rows if cid_chat is not None}
+
     sent_to = 0
 
     for contest, kind in due:
-        targets = [u for u in active_users if u.is_active]
+        contest_id = contest["id"]
+        if (contest_id, kind) in legacy_sent:
+            continue
+
+        contest_divs = _contest_divs(contest)
+        targets: list[User] = []
+        for user in active_users:
+            if not user.is_active or not user.contest_alerts_enabled:
+                continue
+            if kind == "day" and not user.contest_alert_day:
+                continue
+            if kind == "hour" and not user.contest_alert_hour:
+                continue
+            if not (set(parse_contest_divs(user.contest_divs)) & contest_divs):
+                continue
+            if (contest_id, kind, user.telegram_chat_id) in user_sent:
+                continue
+            targets.append(user)
+
         if not targets:
-            _record_contest_alert(db, contest["id"], kind, current_ist)
             continue
 
         msg = format_contest_message(contest, kind, now_ist=current_ist)
-        ok_for_alert = 0
 
         for user in targets:
             try:
@@ -171,7 +217,8 @@ def run_contest_alerts(
                 continue
 
             if res == "ok":
-                ok_for_alert += 1
+                _record_contest_alert(db, contest_id, kind, user.telegram_chat_id, current_ist)
+                user_sent.add((contest_id, kind, user.telegram_chat_id))
                 sent_to += 1
             elif res == "forbidden":
                 user.is_active = False
@@ -180,8 +227,5 @@ def run_contest_alerts(
                     "User chat_id=%s blocked the bot (403) during contest alert; marked is_active=False.",
                     user.telegram_chat_id,
                 )
-
-        if ok_for_alert > 0:
-            _record_contest_alert(db, contest["id"], kind, current_ist)
 
     return {"checked": len(contests), "sent_to": sent_to, "skipped": None}

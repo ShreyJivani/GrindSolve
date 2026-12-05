@@ -1,6 +1,6 @@
 """Mocked unit checks for all four (count_repeats, count_attempts) streak-rule combinations."""
 
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 import sys
 from unittest.mock import MagicMock, patch
@@ -12,7 +12,10 @@ if str(PROJECT_ROOT) not in sys.path:
 from app.codeforces import todays_new_solves
 from app.models import DailyLog, User
 from app.poller import poll_user
-from app.timeutils import IST, ist_day_window, today_ist
+from app.timeutils import IST, ist_day_window
+from scripts._test_lock import test_lock
+
+FAKE_TODAY = date(2026, 12, 15)
 
 
 def make_sub(
@@ -34,7 +37,7 @@ def make_sub(
 
 
 def test_four_combinations_todays_new_solves() -> None:
-    start_ts, _ = ist_day_window(today_ist())
+    start_ts, _ = ist_day_window(FAKE_TODAY)
     already_solved = {"10A", "10B"}
 
     # Submissions today (newest first, matching CF user.status order):
@@ -106,7 +109,7 @@ def test_four_combinations_todays_new_solves() -> None:
 
 
 def test_poller_truthful_solved_problems() -> None:
-    start_ts, _ = ist_day_window(today_ist())
+    start_ts, _ = ist_day_window(FAKE_TODAY)
     subs = [
         make_sub(10, "A", "OldOK", 1000, "OK", start_ts + 500),
         make_sub(10, "B", "OldWA", 1000, "WRONG_ANSWER", start_ts + 450),
@@ -127,7 +130,7 @@ def test_poller_truthful_solved_problems() -> None:
     )
     daily_log = DailyLog(
         telegram_chat_id=123456,
-        log_date=today_ist(),
+        log_date=FAKE_TODAY,
         status="PENDING",
         problems_solved_count=0,
         reminders_sent=0,
@@ -160,6 +163,11 @@ def test_poller_truthful_solved_problems() -> None:
 
 
 if __name__ == "__main__":
-    test_four_combinations_todays_new_solves()
-    test_poller_truthful_solved_problems()
-    print("ALL UNIT CHECKS PASSED")
+    with test_lock():
+        with (
+            patch("app.codeforces.today_ist", return_value=FAKE_TODAY),
+            patch("app.poller.today_ist", return_value=FAKE_TODAY),
+        ):
+            test_four_combinations_todays_new_solves()
+            test_poller_truthful_solved_problems()
+        print("ALL UNIT CHECKS PASSED")

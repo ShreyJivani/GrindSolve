@@ -10,60 +10,71 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from sqlalchemy import delete, select
+from sqlalchemy import select
 
 import app.bot as bot
-from app.codeforces import fetch_upcoming_contests
+from app.codeforces import classify_contest, fetch_upcoming_contests
 from app.contests import contest_alerts_due, format_contest_message, run_contest_alerts
 from app.database import SessionLocal, init_db
 from app.models import ContestAlert, User
 from app.tick import run_tick
 from app.timeutils import IST
+from scripts._test_lock import test_lock
+from scripts.cleanup_test_data import cleanup_throwaway_data
 
 CHAT_ACTIVE = 999999995
 CHAT_SECOND = 999999994
-TEST_CONTEST_IDS = [990001, 990002, 990003]
-
-
-def _cleanup(db) -> None:
-    db.rollback()
-    db.execute(delete(ContestAlert).where(ContestAlert.contest_id.in_(TEST_CONTEST_IDS)))
-    db.execute(delete(User).where(User.telegram_chat_id.in_([CHAT_ACTIVE, CHAT_SECOND])))
-    db.commit()
+TEST_CONTEST_IDS = [990001, 990002, 990003, 990004, 990005, 990006]
 
 
 def test_filter_and_bot_contests() -> None:
+    assert classify_contest("Codeforces Round 999 (Div. 3)") == {"3"}
+    assert classify_contest("Codeforces Round 998 (div. 4)") == {"4"}
+    assert classify_contest("Codeforces Round 997 (Div. 2)") == {"2"}
+    assert classify_contest("Educational Codeforces Round 170") == {"edu"}
+    assert classify_contest("Educational Codeforces Round 171 (Rated for Div. 2)") == {"edu", "2"}
+    assert classify_contest("CodeTON Round 9 (Div. 1 + Div. 2)") == {"1", "2"}
+    assert classify_contest("Hello 2027") == {"other"}
+
     base = datetime(2026, 12, 20, 20, 0, tzinfo=IST)
     raw_cf = [
         {"id": 999, "name": "Codeforces Round 999 (Div. 3)", "phase": "BEFORE", "startTimeSeconds": int((base + timedelta(hours=48)).timestamp()), "durationSeconds": 7200},
         {"id": 998, "name": "Codeforces Round 998 (div. 4)", "phase": "BEFORE", "startTimeSeconds": int(base.timestamp()), "durationSeconds": 8100},
-        {"id": 997, "name": "Codeforces Round 997 (Div. 2)", "phase": "BEFORE", "startTimeSeconds": int(base.timestamp()), "durationSeconds": 7200},
-        {"id": 996, "name": "Educational Round 170", "phase": "BEFORE", "startTimeSeconds": int(base.timestamp()), "durationSeconds": 7200},
+        {"id": 997, "name": "Codeforces Round 997 (Div. 2)", "phase": "BEFORE", "startTimeSeconds": int((base + timedelta(hours=1)).timestamp()), "durationSeconds": 7200},
+        {"id": 996, "name": "Educational Round 170", "phase": "BEFORE", "startTimeSeconds": int((base + timedelta(hours=2)).timestamp()), "durationSeconds": 7200},
         {"id": 995, "name": "Codeforces Round 990 (Div. 3)", "phase": "FINISHED", "startTimeSeconds": int(base.timestamp()), "durationSeconds": 7200},
         {"id": 994, "name": "Codeforces Round 991 (Div. 4)", "phase": "CODING", "startTimeSeconds": int(base.timestamp()), "durationSeconds": 7200},
     ]
     with patch("app.codeforces._cf_get", return_value=(True, raw_cf)):
         contests = fetch_upcoming_contests()
-    assert contests is not None and [c["id"] for c in contests] == [998, 999], contests
+    assert contests is not None and [c["id"] for c in contests] == [998, 997, 996, 999], contests
     assert contests[0]["duration_minutes"] == 135
+    assert contests[0]["divs"] == {"4"} and contests[1]["divs"] == {"2"}
 
+    # Default /contests without user falls back to 3,4; user with contest_divs='2' filters to Div. 2
     with patch("app.bot.fetch_upcoming_contests", return_value=contests):
-        msg = bot._handle_contests_sync()
-        assert "Codeforces Round 998 (div. 4)" in msg
-        assert "https://codeforces.com/contest/998" in msg
+        msg_default = bot._handle_contests_sync()
+        assert "Codeforces Round 998 (div. 4)" in msg_default
+        assert "Codeforces Round 997 (Div. 2)" not in msg_default
+        assert "https://codeforces.com/contest/998" in msg_default
+
+        msg_all = bot._handle_contests_sync(chat_id=CHAT_ACTIVE, show_all=True)
+        assert "Codeforces Round 997 (Div. 2)" in msg_all
+        assert "Educational Round 170" in msg_all
+        assert "Codeforces Round 998 (div. 4)" in msg_all
     with patch("app.bot.fetch_upcoming_contests", return_value=[]):
         assert "no upcoming" in bot._handle_contests_sync().lower()
     with patch("app.bot.fetch_upcoming_contests", return_value=None):
         assert "couldn't be reached" in bot._handle_contests_sync().lower()
 
 
-def main() -> int:
+def _main() -> int:
     init_db()
     test_filter_and_bot_contests()
 
     with SessionLocal() as db:
         try:
-            _cleanup(db)
+            cleanup_throwaway_data(db, verbose=False)
 
             u_active = User(
                 telegram_chat_id=CHAT_ACTIVE,
@@ -177,7 +188,92 @@ def main() -> int:
                 assert u_inactive.is_active is False
                 assert db.scalar(select(ContestAlert).where(ContestAlert.contest_id == 990003, ContestAlert.kind == "hour")) is not None
 
-            # 6. Verify run_tick dry_run_messages=True skips CF contest call and includes contest_alerts
+            # 6. Verify /contests filters by stored user's contest_divs and /contests all returns all
+            u_active.contest_divs = "2,edu"
+            db.commit()
+            bot_contests = [
+                {"id": 990101, "name": "Codeforces Round 101 (Div. 2)", "start": datetime(2026, 12, 20, 20, 0, tzinfo=IST), "duration_minutes": 120, "divs": {"2"}},
+                {"id": 990102, "name": "Codeforces Round 102 (Div. 3)", "start": datetime(2026, 12, 21, 20, 0, tzinfo=IST), "duration_minutes": 120, "divs": {"3"}},
+                {"id": 990103, "name": "Educational Codeforces Round 180", "start": datetime(2026, 12, 22, 20, 0, tzinfo=IST), "duration_minutes": 120, "divs": {"edu"}},
+            ]
+            with patch("app.bot.fetch_upcoming_contests", return_value=bot_contests):
+                filtered_reply = bot._handle_contests_sync(chat_id=CHAT_ACTIVE, show_all=False)
+                assert "Div. 2" in filtered_reply and "Round 101" in filtered_reply
+                assert "Round 180" in filtered_reply
+                assert "Round 102 (Div. 3)" not in filtered_reply
+                all_reply = bot._handle_contests_sync(chat_id=CHAT_ACTIVE, show_all=True)
+                assert "Round 101" in all_reply and "Round 102" in all_reply and "Round 180" in all_reply
+
+            # 7. Per-user contest alerts: different divisions + timing flags + no-qualifier skips
+            with (
+                patch("app.contests._get_active_users", side_effect=only_test_users),
+                patch("app.contests.send_message", side_effect=send_ok),
+            ):
+                u_active.is_active = True
+                u_active.contest_alerts_enabled = True
+                u_active.contest_divs = "3,4"
+                u_active.contest_alert_day = True
+                u_active.contest_alert_hour = True
+
+                u_inactive.is_active = True
+                u_inactive.contest_alerts_enabled = True
+                u_inactive.contest_divs = "1,2"
+                u_inactive.contest_alert_day = False
+                u_inactive.contest_alert_hour = True
+                db.commit()
+
+                sent.clear()
+                c4_start = datetime(2026, 12, 18, 20, 0, tzinfo=IST)
+                c4_div2 = {
+                    "id": 990004,
+                    "name": "Codeforces Round 993 (Div. 1 + Div. 2)",
+                    "start": c4_start,
+                    "duration_minutes": 120,
+                    "divs": {"1", "2"},
+                }
+                c6_other = {
+                    "id": 990006,
+                    "name": "Hello 2027",
+                    "start": c4_start,
+                    "duration_minutes": 120,
+                    "divs": {"other"},
+                }
+                # At 23h before: u_inactive has contest_alert_day=False, c6_other matches neither -> 0 sends, 0 rows
+                with patch("app.contests.fetch_upcoming_contests", return_value=[c4_div2, c6_other]):
+                    res_day = run_contest_alerts(db, now_ist=c4_start - timedelta(hours=23))
+                assert res_day["sent_to"] == 0 and sent == []
+                assert db.scalar(select(ContestAlert).where(ContestAlert.contest_id.in_([990004, 990006]))) is None
+
+                # At 50m before: ONLY u_inactive receives c4_div2 "hour" alert; u_active (divs 3,4) does not; c6_other sends nothing
+                with patch("app.contests.fetch_upcoming_contests", return_value=[c4_div2, c6_other]):
+                    res_hr = run_contest_alerts(db, now_ist=c4_start - timedelta(minutes=50))
+                assert res_hr["sent_to"] == 1 and [cid for cid, _ in sent] == [CHAT_SECOND]
+                row_u2 = db.scalar(
+                    select(ContestAlert).where(
+                        ContestAlert.contest_id == 990004,
+                        ContestAlert.kind == "hour",
+                        ContestAlert.chat_id == CHAT_SECOND,
+                    )
+                )
+                assert row_u2 is not None
+
+                # Legacy NULL-chat_id row prevents any user from getting duplicate alerts
+                sent.clear()
+                c5_start = datetime(2026, 12, 19, 20, 0, tzinfo=IST)
+                c5 = {
+                    "id": 990005,
+                    "name": "Codeforces Round 994 (Div. 3)",
+                    "start": c5_start,
+                    "duration_minutes": 120,
+                    "divs": {"3"},
+                }
+                db.add(ContestAlert(contest_id=990005, kind="day", chat_id=None))
+                db.commit()
+                with patch("app.contests.fetch_upcoming_contests", return_value=[c5]):
+                    res_legacy = run_contest_alerts(db, now_ist=c5_start - timedelta(hours=23))
+                assert res_legacy["sent_to"] == 0 and sent == []
+
+            # 8. Verify run_tick dry_run_messages=True skips CF contest call and includes contest_alerts
             with (
                 patch("app.tick._get_active_users", return_value=[]),
                 patch("app.tick.cache_needs_sync", return_value=False),
@@ -188,9 +284,14 @@ def main() -> int:
 
             print("ALL CONTEST CHECKS PASSED")
         finally:
-            _cleanup(db)
+            cleanup_throwaway_data(db, verbose=False)
 
     return 0
+
+
+def main() -> int:
+    with test_lock():
+        return _main()
 
 
 if __name__ == "__main__":

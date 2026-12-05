@@ -16,17 +16,11 @@ from app.database import SessionLocal, init_db
 from app.models import DailyLog, SolvedProblem, User
 from app.tick import run_tick
 from app.timeutils import IST
+from scripts._test_lock import test_lock
+from scripts.cleanup_test_data import cleanup_throwaway_data
 
 TEST_CHAT_ID = 999999998
 BUDDY_CHAT_ID = 999999997
-
-
-def _cleanup(db) -> None:
-    db.rollback()
-    db.execute(delete(SolvedProblem).where(SolvedProblem.telegram_chat_id == TEST_CHAT_ID))
-    db.execute(delete(DailyLog).where(DailyLog.telegram_chat_id == TEST_CHAT_ID))
-    db.execute(delete(User).where(User.telegram_chat_id == TEST_CHAT_ID))
-    db.commit()
 
 
 def _get_log(db, day: date) -> DailyLog | None:
@@ -38,14 +32,14 @@ def _get_log(db, day: date) -> DailyLog | None:
     )
 
 
-def main() -> int:
+def _main() -> int:
     init_db()
     day1 = date(2026, 12, 10)
     day2 = date(2026, 12, 11)
 
     with SessionLocal() as db:
         try:
-            _cleanup(db)
+            cleanup_throwaway_data(db, verbose=False)
 
             user = User(
                 telegram_chat_id=TEST_CHAT_ID,
@@ -64,7 +58,11 @@ def main() -> int:
             # Scope active users to our throwaway user so real users in Neon are untouched.
             only_test_user = lambda session: [session.get(User, TEST_CHAT_ID)]
 
-            with patch("app.tick._get_active_users", side_effect=only_test_user):
+            with (
+                patch("app.tick._get_active_users", side_effect=only_test_user),
+                patch("app.tick.cache_needs_sync", return_value=False),
+                patch("app.tick.fetch_upcoming_contests", return_value=[]),
+            ):
                 # 1. Pending user at 10:00 IST (still polled, stays PENDING)
                 with patch("app.poller.fetch_recent_submissions", return_value=[]):
                     s = run_tick(db, now_ist=datetime(2026, 12, 10, 10, 0, tzinfo=IST))
@@ -170,11 +168,87 @@ def main() -> int:
                 assert user.current_streak == 4
                 assert log2 is not None and log2.status == "PENDING" and log2.problems_solved_count == 0
 
+                # 10. Custom reminder_start_minute=1200 (20:00): NOT reminded at 19:00, IS reminded at 20:00
+                day3 = date(2026, 12, 12)
+                user.reminder_start_minute = 1200
+                user.reminder_interval_minutes = 60
+                user.final_call_enabled = True
+                user.final_call_minute = 1320
+                user.reminders_enabled = True
+                db.commit()
+                with (
+                    patch("app.poller.fetch_recent_submissions", return_value=[]),
+                    patch("app.tick.cache_needs_sync", return_value=False),
+                ):
+                    s = run_tick(db, now_ist=datetime(2026, 12, 12, 19, 0, tzinfo=IST))
+                    log3 = _get_log(db, day3)
+                    assert s["reminders_due"] == 0 and log3 is not None and log3.status == "PENDING"
+
+                    s = run_tick(db, now_ist=datetime(2026, 12, 12, 20, 0, tzinfo=IST))
+                    db.refresh(log3)
+                    assert s["reminders_due"] == 1 and log3.status == "REMINDING" and log3.reminders_sent == 1
+
+                # 11. Custom 30-minute interval: reminded 18:00, skipped 18:15, reminded 18:30
+                day4 = date(2026, 12, 13)
+                user.reminder_start_minute = 1080
+                user.reminder_interval_minutes = 30
+                db.commit()
+                with (
+                    patch("app.poller.fetch_recent_submissions", return_value=[]),
+                    patch("app.tick.cache_needs_sync", return_value=False),
+                ):
+                    s1 = run_tick(db, now_ist=datetime(2026, 12, 13, 18, 0, tzinfo=IST))
+                    s2 = run_tick(db, now_ist=datetime(2026, 12, 13, 18, 15, tzinfo=IST))
+                    s3 = run_tick(db, now_ist=datetime(2026, 12, 13, 18, 30, tzinfo=IST))
+                log4 = _get_log(db, day4)
+                assert s1["reminders_due"] == 1 and s2["reminders_due"] == 0 and s3["reminders_due"] == 1
+                assert log4 is not None and log4.reminders_sent == 2
+
+                # 12. Custom 180-minute interval + final_call_enabled=False
+                day5 = date(2026, 12, 14)
+                user.reminder_start_minute = 1080
+                user.reminder_interval_minutes = 180
+                user.final_call_enabled = False
+                db.commit()
+                with (
+                    patch("app.poller.fetch_recent_submissions", return_value=[]),
+                    patch("app.tick.cache_needs_sync", return_value=False),
+                ):
+                    r18 = run_tick(db, now_ist=datetime(2026, 12, 14, 18, 0, tzinfo=IST))
+                    r20 = run_tick(db, now_ist=datetime(2026, 12, 14, 20, 0, tzinfo=IST))
+                    r21 = run_tick(db, now_ist=datetime(2026, 12, 14, 21, 0, tzinfo=IST))
+                    r22 = run_tick(db, now_ist=datetime(2026, 12, 14, 22, 0, tzinfo=IST))
+                log5 = _get_log(db, day5)
+                assert r18["reminders_due"] == 1 and r20["reminders_due"] == 0 and r21["reminders_due"] == 1
+                assert r22["final_calls_due"] == 0 and log5 is not None and log5.status == "REMINDING"
+
+                # 13. reminders_enabled=False: polls CF & advances state without sending reminders or final call
+                day6 = date(2026, 12, 15)
+                user.reminders_enabled = False
+                user.final_call_enabled = True
+                user.reminder_interval_minutes = 60
+                db.commit()
+                with (
+                    patch("app.poller.fetch_recent_submissions", return_value=[]),
+                    patch("app.tick.cache_needs_sync", return_value=False),
+                ):
+                    n1 = run_tick(db, now_ist=datetime(2026, 12, 15, 19, 0, tzinfo=IST))
+                    n2 = run_tick(db, now_ist=datetime(2026, 12, 15, 22, 0, tzinfo=IST))
+                log6 = _get_log(db, day6)
+                assert n1["users_polled"] == 1 and n1["reminders_due"] == 0
+                assert n2["users_polled"] == 1 and n2["final_calls_due"] == 0
+                assert log6 is not None and log6.reminders_sent == 0 and log6.status == "FINAL_CALL"
+
             print("ALL TICK CHECKS PASSED")
         finally:
-            _cleanup(db)
+            cleanup_throwaway_data(db, verbose=False)
 
     return 0
+
+
+def main() -> int:
+    with test_lock():
+        return _main()
 
 
 if __name__ == "__main__":
