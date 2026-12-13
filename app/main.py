@@ -12,7 +12,7 @@ import time
 from typing import Any
 
 from fastapi import FastAPI, Header, HTTPException, Request
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 from telegram import BotCommand, MenuButtonCommands, Update
 
@@ -22,11 +22,27 @@ from app.database import SessionLocal, init_db
 from app.stats import get_stats
 from app.tick import run_tick
 
+
+def _configure_logging() -> None:
+    """Ensure app INFO summaries and exception tracebacks emit even under uvicorn."""
+    root_logger = logging.getLogger()
+    if not root_logger.handlers:
+        logging.basicConfig(
+            level=logging.INFO,
+            format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
+        )
+    elif root_logger.level > logging.INFO or root_logger.level == logging.NOTSET:
+        root_logger.setLevel(logging.INFO)
+    logging.getLogger("app").setLevel(logging.INFO)
+
+
+_configure_logging()
 logger = logging.getLogger(__name__)
 logging.getLogger("httpx").setLevel(logging.WARNING)
 logging.getLogger("httpcore").setLevel(logging.WARNING)
 
 _tick_lock = threading.Lock()
+_active_tick_thread: threading.Thread | None = None
 _stats_cache_lock = threading.Lock()
 _stats_cache: dict[str, tuple[float, dict[str, Any]]] = {}
 _STATS_CACHE_TTL_SECONDS = 60.0
@@ -178,11 +194,32 @@ def _run_tick_sync() -> dict[str, Any]:
         return run_tick(db, dry_run_messages=False)
 
 
-@app.post("/tick")
+def _run_tick_worker() -> None:
+    """Run one tick in the background, logging full tracebacks on error, always releasing the lock."""
+    try:
+        _run_tick_sync()
+    except Exception:
+        logger.exception("Unhandled error during background /tick execution")
+    finally:
+        _tick_lock.release()
+
+
+def _wait_for_tick(timeout: float = 10.0) -> bool:
+    """Wait for the most recently spawned background tick thread (for deterministic tests)."""
+    thread = _active_tick_thread
+    if thread is None:
+        return True
+    thread.join(timeout=timeout)
+    return not thread.is_alive()
+
+
+@app.post("/tick", response_class=PlainTextResponse)
 async def tick(
     x_cron_secret: str | None = Header(default=None, alias="X-CRON-SECRET"),
-) -> dict[str, Any]:
-    """Run one stateless rollover/polling/reminder tick when authorized."""
+) -> PlainTextResponse:
+    """Validate cron secret, start one tick in the background, and immediately return 'ok'."""
+    global _active_tick_thread
+
     if (
         not TICK_SECRET
         or not x_cron_secret
@@ -191,13 +228,24 @@ async def tick(
         raise HTTPException(status_code=401, detail="Unauthorized")
 
     if not _tick_lock.acquire(blocking=False):
-        return {"status": "busy"}
+        logger.info("Tick skipped: another tick is already running.")
+        return PlainTextResponse("ok")
 
     try:
-        summary = await asyncio.to_thread(_run_tick_sync)
-        return {"status": "ok", **summary}
-    finally:
+        worker = threading.Thread(
+            target=_run_tick_worker,
+            name="grindsolve-tick",
+            daemon=True,
+        )
+        _active_tick_thread = worker
+        worker.start()
+    except Exception:
+        _active_tick_thread = None
         _tick_lock.release()
+        logger.exception("Failed to start background /tick thread")
+        raise
+
+    return PlainTextResponse("ok")
 
 
 def _get_stats_sync(cf_handle: str) -> dict[str, Any] | None:

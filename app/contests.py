@@ -210,24 +210,24 @@ def run_contest_alerts(
         for user in targets:
             try:
                 res = send_message(user.telegram_chat_id, msg)
-            except Exception as exc:
-                logger.warning(
-                    "Contest alert send failed for chat_id=%s (%s)",
+                if res == "ok":
+                    _record_contest_alert(db, contest_id, kind, user.telegram_chat_id, current_ist)
+                    user_sent.add((contest_id, kind, user.telegram_chat_id))
+                    sent_to += 1
+                elif res == "forbidden":
+                    user.is_active = False
+                    db.commit()
+                    logger.warning(
+                        "User chat_id=%s blocked the bot (403) during contest alert; marked is_active=False.",
+                        user.telegram_chat_id,
+                    )
+            except Exception:
+                db.rollback()
+                logger.exception(
+                    "Contest alert processing failed for chat_id=%s contest_id=%s",
                     user.telegram_chat_id,
-                    type(exc).__name__,
+                    contest_id,
                 )
                 continue
-
-            if res == "ok":
-                _record_contest_alert(db, contest_id, kind, user.telegram_chat_id, current_ist)
-                user_sent.add((contest_id, kind, user.telegram_chat_id))
-                sent_to += 1
-            elif res == "forbidden":
-                user.is_active = False
-                db.commit()
-                logger.warning(
-                    "User chat_id=%s blocked the bot (403) during contest alert; marked is_active=False.",
-                    user.telegram_chat_id,
-                )
 
     return {"checked": len(contests), "sent_to": sent_to, "skipped": None}
