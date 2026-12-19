@@ -1,13 +1,26 @@
 """SQLAlchemy 2.x PostgreSQL engine, session factory, and schema initialization."""
 
-from collections.abc import Generator
+from collections.abc import Callable, Generator
+import logging
 import os
+import time
+from typing import TypeVar
 
 from dotenv import load_dotenv
 from sqlalchemy import create_engine
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
+from sqlalchemy.pool import NullPool
 
 load_dotenv()
+
+logger = logging.getLogger(__name__)
+
+T = TypeVar("T")
+
+DB_CONNECT_TIMEOUT_SECONDS = 5
+DB_CONNECT_MAX_RETRIES = 3
+DB_CONNECT_RETRY_WAIT_SECONDS = 2.0
 
 
 class Base(DeclarativeBase):
@@ -34,8 +47,13 @@ def normalize_database_url(raw_url: str) -> str:
 
 DATABASE_URL = normalize_database_url(os.getenv("DATABASE_URL", ""))
 
-# pool_pre_ping=True and pool_recycle=300 handle Neon idle connection closures cleanly.
-engine = create_engine(DATABASE_URL, pool_pre_ping=True, pool_recycle=300)
+# NullPool ensures no connections remain open between requests so Neon can autosuspend.
+engine = create_engine(
+    DATABASE_URL,
+    poolclass=NullPool,
+    pool_pre_ping=True,
+    connect_args={"connect_timeout": DB_CONNECT_TIMEOUT_SECONDS},
+)
 
 SessionLocal = sessionmaker(
     bind=engine,
@@ -43,6 +61,43 @@ SessionLocal = sessionmaker(
     autocommit=False,
     expire_on_commit=False,
 )
+
+
+def run_with_db_retry(
+    fn: Callable[[], T],
+    *,
+    operation: str = "database operation",
+    on_retry: Callable[[], None] | None = None,
+) -> T:
+    """Retry transient OperationalError (e.g. Neon cold start) up to 3 times with a 2s wait."""
+    max_attempts = DB_CONNECT_MAX_RETRIES + 1
+    for attempt in range(1, max_attempts + 1):
+        try:
+            return fn()
+        except OperationalError as exc:
+            if on_retry is not None:
+                try:
+                    on_retry()
+                except Exception:
+                    pass
+            if attempt >= max_attempts:
+                logger.error(
+                    "Giving up on %s after %s retries due to database connection error: %s",
+                    operation,
+                    DB_CONNECT_MAX_RETRIES,
+                    exc,
+                )
+                raise
+            logger.warning(
+                "Database connection failed during %s (attempt %s/%s); retrying in %.0fs: %s",
+                operation,
+                attempt,
+                max_attempts,
+                DB_CONNECT_RETRY_WAIT_SECONDS,
+                exc,
+            )
+            time.sleep(DB_CONNECT_RETRY_WAIT_SECONDS)
+    raise AssertionError("Unreachable")
 
 
 def get_db() -> Generator[Session, None, None]:

@@ -130,6 +130,8 @@ def _record_contest_alert(
     kind: str,
     chat_id: int,
     sent_at: datetime,
+    *,
+    commit: bool = True,
 ) -> None:
     """Insert a per-user contest_alerts row idempotently."""
     stmt = (
@@ -138,7 +140,8 @@ def _record_contest_alert(
         .on_conflict_do_nothing(constraint="uq_contest_alerts_contest_kind_chat")
     )
     db.execute(stmt)
-    db.commit()
+    if commit:
+        db.commit()
 
 
 def _contest_divs(contest: dict[str, Any]) -> set[str]:
@@ -153,6 +156,8 @@ def run_contest_alerts(
     db: Session,
     now_ist: datetime | None = None,
     contests: list[dict[str, Any]] | None = None,
+    *,
+    commit: bool = True,
 ) -> dict[str, Any]:
     """Send per-user due contest alerts outside quiet hours (23:00-07:00 IST)."""
     current_ist = current_now_ist() if now_ist is None else _to_ist(now_ist)
@@ -208,24 +213,38 @@ def run_contest_alerts(
         msg = format_contest_message(contest, kind, now_ist=current_ist)
 
         for user in targets:
+            chat_id = user.telegram_chat_id
             try:
-                res = send_message(user.telegram_chat_id, msg)
+                res = send_message(chat_id, msg)
                 if res == "ok":
-                    _record_contest_alert(db, contest_id, kind, user.telegram_chat_id, current_ist)
-                    user_sent.add((contest_id, kind, user.telegram_chat_id))
+                    if commit:
+                        _record_contest_alert(
+                            db, contest_id, kind, chat_id, current_ist, commit=True
+                        )
+                    else:
+                        with db.begin_nested():
+                            _record_contest_alert(
+                                db, contest_id, kind, chat_id, current_ist, commit=False
+                            )
+                    user_sent.add((contest_id, kind, chat_id))
                     sent_to += 1
                 elif res == "forbidden":
-                    user.is_active = False
-                    db.commit()
+                    if commit:
+                        user.is_active = False
+                        db.commit()
+                    else:
+                        with db.begin_nested():
+                            user.is_active = False
                     logger.warning(
                         "User chat_id=%s blocked the bot (403) during contest alert; marked is_active=False.",
-                        user.telegram_chat_id,
+                        chat_id,
                     )
             except Exception:
-                db.rollback()
+                if commit:
+                    db.rollback()
                 logger.exception(
                     "Contest alert processing failed for chat_id=%s contest_id=%s",
-                    user.telegram_chat_id,
+                    chat_id,
                     contest_id,
                 )
                 continue

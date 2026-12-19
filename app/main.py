@@ -3,6 +3,7 @@
 import asyncio
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from datetime import datetime
 import hmac
 import logging
 from pathlib import Path
@@ -18,9 +19,10 @@ from telegram import BotCommand, MenuButtonCommands, Update
 
 from app.bot import build_application
 from app.config import PUBLIC_URL, TICK_SECRET, WEBHOOK_SECRET, settings  # noqa: F401
-from app.database import SessionLocal, init_db
+from app.database import SessionLocal, init_db, run_with_db_retry  # noqa: F401
 from app.stats import get_stats
 from app.tick import run_tick
+from app.timeutils import IST, now_ist as current_now_ist
 
 
 def _configure_logging() -> None:
@@ -53,9 +55,7 @@ STATIC_DIR = BASE_DIR / "static"
 
 @asynccontextmanager
 async def lifespan(fastapi_app: FastAPI) -> AsyncIterator[None]:
-    """Initialize DB, Telegram Application, and optional webhook on startup."""
-    init_db()
-
+    """Initialize Telegram Application and optional webhook without waking the database."""
     tg_app = build_application(force_ipv4=False)
     fastapi_app.state.tg_app = tg_app
 
@@ -213,11 +213,20 @@ def _wait_for_tick(timeout: float = 10.0) -> bool:
     return not thread.is_alive()
 
 
-@app.post("/tick", response_class=PlainTextResponse)
+def _is_tick_quiet_hours(dt: datetime) -> bool:
+    """Return True when IST time is outside 09:00-23:59 and outside 00:00-00:15."""
+    ist_dt = dt.astimezone(IST) if dt.tzinfo is not None else dt.replace(tzinfo=IST)
+    minute_of_day = ist_dt.hour * 60 + ist_dt.minute
+    in_daytime = (9 * 60) <= minute_of_day <= (23 * 60 + 59)
+    in_rollover_window = 0 <= minute_of_day <= 15
+    return not (in_daytime or in_rollover_window)
+
+
+@app.post("/tick", response_model=None)
 async def tick(
     x_cron_secret: str | None = Header(default=None, alias="X-CRON-SECRET"),
-) -> PlainTextResponse:
-    """Validate cron secret, start one tick in the background, and immediately return 'ok'."""
+) -> PlainTextResponse | JSONResponse:
+    """Validate cron secret, skip quiet hours without touching DB, else run tick in background."""
     global _active_tick_thread
 
     if (
@@ -226,6 +235,11 @@ async def tick(
         or not hmac.compare_digest(x_cron_secret, TICK_SECRET)
     ):
         raise HTTPException(status_code=401, detail="Unauthorized")
+
+    now = current_now_ist()
+    if _is_tick_quiet_hours(now):
+        logger.info("Tick skipped: quiet hours (%s IST).", now.strftime("%H:%M"))
+        return JSONResponse({"status": "skipped", "reason": "quiet hours"})
 
     if not _tick_lock.acquire(blocking=False):
         logger.info("Tick skipped: another tick is already running.")
@@ -249,9 +263,12 @@ async def tick(
 
 
 def _get_stats_sync(cf_handle: str) -> dict[str, Any] | None:
-    """Open a DB session inside the worker thread and fetch public user stats."""
-    with SessionLocal() as db:
-        return get_stats(db, cf_handle)
+    """Open a DB session inside the worker thread and fetch public user stats with retry."""
+    def _fetch() -> dict[str, Any] | None:
+        with SessionLocal() as db:
+            return get_stats(db, cf_handle)
+
+    return run_with_db_retry(_fetch, operation="get_stats")
 
 
 @app.get("/api/stats/{cf_handle}")

@@ -1,18 +1,20 @@
 """Stateless daily tick state machine for rollover and IST Telegram notifications."""
 
-from datetime import datetime, time, timedelta
+from datetime import date, datetime, time, timedelta
 import logging
 import time as time_mod
 from typing import Any
 
-from sqlalchemy import select
-from sqlalchemy.orm import Session
+from sqlalchemy import and_, exists, or_, select
+from sqlalchemy.exc import OperationalError
+from sqlalchemy.orm import Session, aliased
 
 from app.cache import cache_needs_sync, sync_problems_cache
 from app.codeforces import fetch_upcoming_contests
 from app.contests import run_contest_alerts
 
 from app.config import ROLLOVER_HOUR_IST, ROLLOVER_MINUTE_IST
+from app.database import run_with_db_retry
 from app.messages import (
     buddy_alert_message,
     completion_milestone_for_user,
@@ -21,7 +23,7 @@ from app.messages import (
     missed_message,
     reminder_message,
 )
-from app.models import DailyLog, User
+from app.models import DailyLog, SolvedProblem, User
 from app.poller import poll_user
 from app.telegram_send import send_message
 from app.timeutils import IST, now_ist as current_now_ist
@@ -32,7 +34,7 @@ logger = logging.getLogger(__name__)
 POLL_DELAY_SECONDS = 2.1
 
 
-def _get_active_users(db: Session) -> list[User]:
+def _default_get_active_users(db: Session) -> list[User]:
     """Return active registered users ordered deterministically by chat ID."""
     return list(
         db.scalars(
@@ -41,6 +43,44 @@ def _get_active_users(db: Session) -> list[User]:
             .order_by(User.telegram_chat_id)
         )
     )
+
+
+_get_active_users = _default_get_active_users
+
+
+def _fetch_active_users_with_today_log(
+    db: Session, today: date
+) -> list[tuple[User, DailyLog | None]]:
+    """Fetch active users with today's status != COMPLETED (or unclosed old log) in ONE query."""
+    old_log_alias = aliased(DailyLog)
+    has_unclosed_old = exists(
+        select(1).where(
+            old_log_alias.telegram_chat_id == User.telegram_chat_id,
+            old_log_alias.log_date < today,
+            old_log_alias.status.notin_(["COMPLETED", "MISSED"]),
+        )
+    )
+    stmt = (
+        select(User, DailyLog)
+        .outerjoin(
+            DailyLog,
+            and_(
+                DailyLog.telegram_chat_id == User.telegram_chat_id,
+                DailyLog.log_date == today,
+            ),
+        )
+        .where(
+            User.is_active.is_(True),
+            User.cf_handle.is_not(None),
+            or_(
+                DailyLog.id.is_(None),
+                DailyLog.status != "COMPLETED",
+                has_unclosed_old,
+            ),
+        )
+        .order_by(User.telegram_chat_id)
+    )
+    return [(user, today_log) for user, today_log in db.execute(stmt).all()]
 
 
 def _deliver_message(
@@ -70,6 +110,7 @@ def _send_to_user(
     dry_run_messages: bool,
     *,
     reply_markup: dict[str, Any] | None = None,
+    commit: bool = True,
 ) -> str:
     """Send a message to a user and deactivate them if Telegram returns 403 forbidden."""
     res = _deliver_message(
@@ -80,7 +121,8 @@ def _send_to_user(
     )
     if res == "forbidden":
         user.is_active = False
-        db.commit()
+        if commit:
+            db.commit()
         logger.warning(
             "User chat_id=%s blocked the bot (403); marked is_active=False.",
             user.telegram_chat_id,
@@ -116,11 +158,76 @@ def run_tick(
     now_ist: datetime | None = None,
     dry_run_messages: bool = True,
 ) -> dict[str, Any]:
-    """Run one stateless rollover + daily polling/reminder tick in IST."""
+    """Run one stateless rollover + daily polling/reminder tick in IST with batched DB access."""
     current_ist = current_now_ist() if now_ist is None else _to_ist(now_ist)
-
     today = current_ist.date()
-    active_users = _get_active_users(db)
+
+    def _load_tick_snapshot() -> tuple[
+        list[tuple[User, DailyLog | None]],
+        dict[int, DailyLog],
+        dict[int, list[tuple[str, datetime]]],
+    ]:
+        # Single query for active users whose today status is not COMPLETED (or with unclosed old log).
+        if _get_active_users is not _default_get_active_users:
+            users = [u for u in _get_active_users(db) if u is not None]
+            today_map: dict[int, DailyLog] = {}
+            if users:
+                uids = [u.telegram_chat_id for u in users]
+                for log in db.scalars(
+                    select(DailyLog).where(
+                        DailyLog.telegram_chat_id.in_(uids),
+                        DailyLog.log_date == today,
+                    )
+                ):
+                    today_map[log.telegram_chat_id] = log
+            rows = [(u, today_map.get(u.telegram_chat_id)) for u in users]
+        else:
+            rows = _fetch_active_users_with_today_log(db, today)
+
+        if not rows:
+            return rows, {}, {}
+
+        all_chat_ids = [u.telegram_chat_id for u, _ in rows]
+
+        # One query for the newest unclosed prior daily_log per user.
+        old_map: dict[int, DailyLog] = {}
+        for old_log in db.scalars(
+            select(DailyLog)
+            .where(
+                DailyLog.telegram_chat_id.in_(all_chat_ids),
+                DailyLog.log_date < today,
+                DailyLog.status.notin_(["COMPLETED", "MISSED"]),
+            )
+            .order_by(DailyLog.telegram_chat_id, DailyLog.log_date.desc())
+        ):
+            old_map.setdefault(old_log.telegram_chat_id, old_log)
+
+        # One query for solved_problems across all candidate users (no per-user SELECTs).
+        solved_map: dict[int, list[tuple[str, datetime]]] = {}
+        for uid, prob_key, solved_at in db.execute(
+            select(
+                SolvedProblem.telegram_chat_id,
+                SolvedProblem.problem_key,
+                SolvedProblem.solved_at,
+            ).where(SolvedProblem.telegram_chat_id.in_(all_chat_ids))
+        ).all():
+            solved_map.setdefault(uid, []).append((prob_key, solved_at))
+
+        return rows, old_map, solved_map
+
+    try:
+        users_and_today, old_logs_by_user, solved_by_user = run_with_db_retry(
+            _load_tick_snapshot,
+            operation="tick initial query",
+            on_retry=db.rollback,
+        )
+    except OperationalError:
+        db.rollback()
+        raise
+
+    today_logs_by_user: dict[int, DailyLog] = {
+        u.telegram_chat_id: tlog for u, tlog in users_and_today if tlog is not None
+    }
 
     polled_chat_ids: set[int] = set()
     completed_today = 0
@@ -133,163 +240,149 @@ def run_tick(
 
     # --- a) ROLLOVER: close yesterday (or earlier unclosed day) after 00:05 IST ---
     rollover_candidates: list[tuple[User, DailyLog]] = []
-    for user in active_users:
-        try:
-            pending_old_log = db.scalar(
-                select(DailyLog)
-                .where(
-                    DailyLog.telegram_chat_id == user.telegram_chat_id,
-                    DailyLog.log_date < today,
-                    DailyLog.status.notin_(["COMPLETED", "MISSED"]),
-                )
-                .order_by(DailyLog.log_date.desc())
-                .limit(1)
-            )
-            if pending_old_log is None:
-                continue
+    for user, _ in users_and_today:
+        pending_old_log = old_logs_by_user.get(user.telegram_chat_id)
+        if pending_old_log is None:
+            continue
 
-            rollover_cutoff = datetime.combine(
-                pending_old_log.log_date + timedelta(days=1),
-                time(ROLLOVER_HOUR_IST, ROLLOVER_MINUTE_IST),
-                tzinfo=IST,
-            )
-            if current_ist >= rollover_cutoff:
-                rollover_candidates.append((user, pending_old_log))
-        except Exception:
-            db.rollback()
-            errors += 1
-            logger.exception(
-                "Error checking rollover candidate for chat_id=%s", user.telegram_chat_id
-            )
+        rollover_cutoff = datetime.combine(
+            pending_old_log.log_date + timedelta(days=1),
+            time(ROLLOVER_HOUR_IST, ROLLOVER_MINUTE_IST),
+            tzinfo=IST,
+        )
+        if current_ist >= rollover_cutoff:
+            rollover_candidates.append((user, pending_old_log))
 
     for idx, (user, old_log) in enumerate(rollover_candidates):
+        chat_id = user.telegram_chat_id
         try:
-            res = poll_user(db, user, day=old_log.log_date)
-            polled_chat_ids.add(user.telegram_chat_id)
+            res = poll_user(
+                db,
+                user,
+                day=old_log.log_date,
+                commit=False,
+                daily_log=old_log,
+                solved_rows=solved_by_user.setdefault(chat_id, []),
+            )
+            polled_chat_ids.add(chat_id)
 
             if res in ("skipped", "error"):
                 # Do not penalize when Codeforces cannot be reached; retry next tick.
                 skipped_cf_errors += 1
                 if res == "error":
                     errors += 1
-            else:
-                db.refresh(old_log)
-                if old_log.status not in ("COMPLETED", "MISSED"):
+            elif old_log.status not in ("COMPLETED", "MISSED"):
+                with db.begin_nested():
                     old_log.status = "MISSED"
                     user.current_streak = 0
-                    db.commit()
-                    newly_missed += 1
+                newly_missed += 1
 
-                    missed_text = missed_message(
-                        user.telegram_chat_id,
+                missed_text = missed_message(
+                    chat_id,
+                    old_log.log_date,
+                    user.cf_handle or "coder",
+                )
+                if _send_to_user(db, user, missed_text, dry_run_messages, commit=False) == "error":
+                    errors += 1
+
+                if user.buddy_chat_id is not None:
+                    buddy_alerts_due += 1
+                    buddy_text = buddy_alert_message(
+                        user.cf_handle or "your buddy",
                         old_log.log_date,
-                        user.cf_handle or "coder",
                     )
-                    if _send_to_user(db, user, missed_text, dry_run_messages) == "error":
+                    buddy_res = _deliver_message(
+                        user.buddy_chat_id, buddy_text, dry_run_messages
+                    )
+                    if buddy_res == "error":
                         errors += 1
-
-                    if user.buddy_chat_id is not None:
-                        buddy_alerts_due += 1
-                        buddy_text = buddy_alert_message(
-                            user.cf_handle or "your buddy",
-                            old_log.log_date,
+                    if buddy_res in ("forbidden", "error") and user.is_active:
+                        warn_res = _send_to_user(
+                            db,
+                            user,
+                            "⚠️ Your buddy couldn't be reached and should press Start on the bot.",
+                            dry_run_messages,
+                            commit=False,
                         )
-                        buddy_res = _deliver_message(
-                            user.buddy_chat_id, buddy_text, dry_run_messages
-                        )
-                        if buddy_res == "error":
+                        if warn_res == "error":
                             errors += 1
-                        if buddy_res in ("forbidden", "error") and user.is_active:
-                            warn_res = _send_to_user(
-                                db,
-                                user,
-                                "⚠️ Your buddy couldn't be reached and should press Start on the bot.",
-                                dry_run_messages,
-                            )
-                            if warn_res == "error":
-                                errors += 1
         except Exception:
-            db.rollback()
             errors += 1
-            logger.exception("Unhandled error during rollover for chat_id=%s", user.telegram_chat_id)
+            logger.exception("Unhandled error during rollover for chat_id=%s", chat_id)
 
         if idx < len(rollover_candidates) - 1:
             time_mod.sleep(POLL_DELAY_SECONDS)
 
     # --- b) TODAY: poll every active user not yet COMPLETED or MISSED ---
     today_candidates: list[User] = []
-    for user in active_users:
-        try:
-            if not user.is_active:
-                continue
-            today_log = db.scalar(
-                select(DailyLog).where(
-                    DailyLog.telegram_chat_id == user.telegram_chat_id,
-                    DailyLog.log_date == today,
-                )
-            )
-            if today_log is not None and today_log.status in ("COMPLETED", "MISSED"):
-                continue
-            today_candidates.append(user)
-        except Exception:
-            db.rollback()
-            errors += 1
-            logger.exception(
-                "Error checking today candidate for chat_id=%s", user.telegram_chat_id
-            )
+    for user, today_log in users_and_today:
+        if not user.is_active:
+            continue
+        if today_log is not None and today_log.status in ("COMPLETED", "MISSED"):
+            continue
+        today_candidates.append(user)
 
     now_minutes = current_ist.hour * 60 + current_ist.minute
 
     for idx, user in enumerate(today_candidates):
+        chat_id = user.telegram_chat_id
         try:
-            res = poll_user(db, user, day=today)
-            polled_chat_ids.add(user.telegram_chat_id)
+            today_log = today_logs_by_user.get(chat_id)
+            if today_log is None:
+                today_log = DailyLog(
+                    telegram_chat_id=chat_id,
+                    log_date=today,
+                    status="PENDING",
+                    problems_solved_count=0,
+                    reminders_sent=0,
+                )
+
+            res = poll_user(
+                db,
+                user,
+                day=today,
+                commit=False,
+                daily_log=today_log,
+                solved_rows=solved_by_user.setdefault(chat_id, []),
+            )
+            polled_chat_ids.add(chat_id)
+            if res not in ("skipped", "error", "inactive"):
+                today_logs_by_user[chat_id] = today_log
 
             if res == "completed":
                 completed_today += 1
-                db.refresh(user)
-                today_log = db.scalar(
-                    select(DailyLog).where(
-                        DailyLog.telegram_chat_id == user.telegram_chat_id,
-                        DailyLog.log_date == today,
-                    )
-                )
                 solved_count = (
                     today_log.problems_solved_count
                     if today_log is not None
                     else (user.daily_target if user.daily_target > 0 else 1)
                 )
                 done_text = done_message(
-                    user.telegram_chat_id,
+                    chat_id,
                     today,
                     user.cf_handle or "coder",
                     user.current_streak,
                     solved_today=solved_count,
                     daily_target=user.daily_target,
                 )
-                done_res = _send_to_user(db, user, done_text, dry_run_messages)
+                done_res = _send_to_user(db, user, done_text, dry_run_messages, commit=False)
                 if done_res == "error":
                     errors += 1
                 milestone_text = completion_milestone_for_user(
                     user.current_streak, user.cf_handle
                 )
                 if milestone_text is not None and done_res == "ok" and user.is_active:
-                    if _send_to_user(db, user, milestone_text, dry_run_messages) == "error":
+                    if (
+                        _send_to_user(db, user, milestone_text, dry_run_messages, commit=False)
+                        == "error"
+                    ):
                         errors += 1
             elif res in ("skipped", "error"):
                 skipped_cf_errors += 1
                 if res == "error":
                     errors += 1
             elif res in ("no_new_solves", "progress"):
-                today_log = db.scalar(
-                    select(DailyLog).where(
-                        DailyLog.telegram_chat_id == user.telegram_chat_id,
-                        DailyLog.log_date == today,
-                    )
-                )
                 if today_log is not None and today_log.status not in ("COMPLETED", "MISSED"):
                     goal = user.daily_target if user.daily_target > 0 else 1
-                    time_left = _time_left_until_midnight(current_ist)
                     start_minute = int(user.reminder_start_minute)
                     final_minute = int(user.final_call_minute)
                     reminder_interval = timedelta(minutes=int(user.reminder_interval_minutes))
@@ -310,16 +403,15 @@ def run_tick(
                                     final_text,
                                     dry_run_messages,
                                     reply_markup=build_reminder_reply_markup_dict(),
+                                    commit=False,
                                 )
                                 if send_res == "ok":
                                     today_log.status = "FINAL_CALL"
-                                    db.commit()
                                     final_calls_due += 1
                                 elif send_res == "error":
                                     errors += 1
                             else:
                                 today_log.status = "FINAL_CALL"
-                                db.commit()
                     elif now_minutes >= start_minute:
                         due = (
                             today_log.last_reminded_at is None
@@ -341,6 +433,7 @@ def run_tick(
                                 reminder_text,
                                 dry_run_messages,
                                 reply_markup=build_reminder_reply_markup_dict(),
+                                commit=False,
                             )
                             if send_res == "ok":
                                 today_log.last_reminded_at = current_ist
@@ -348,15 +441,12 @@ def run_tick(
                                 reminders_due += 1
                             elif send_res == "error":
                                 errors += 1
-                        db.commit()
                     else:
                         if today_log.status != "PENDING":
                             today_log.status = "PENDING"
-                            db.commit()
         except Exception:
-            db.rollback()
             errors += 1
-            logger.exception("Unhandled error during daily tick for chat_id=%s", user.telegram_chat_id)
+            logger.exception("Unhandled error during daily tick for chat_id=%s", chat_id)
 
         if idx < len(today_candidates) - 1:
             time_mod.sleep(POLL_DELAY_SECONDS)
@@ -365,9 +455,8 @@ def run_tick(
     cache_sync = "not_needed"
     try:
         if cache_needs_sync(db, current_ist):
-            cache_sync = sync_problems_cache(db)
+            cache_sync = sync_problems_cache(db, commit=False)
     except Exception:
-        db.rollback()
         errors += 1
         logger.exception("Unexpected error during problems_cache sync in run_tick")
         cache_sync = "skipped"
@@ -380,12 +469,22 @@ def run_tick(
             if upcoming is None:
                 contest_alerts = {"checked": 0, "sent_to": 0, "skipped": "cf_error"}
             else:
-                contest_alerts = run_contest_alerts(db, current_ist, contests=upcoming)
+                contest_alerts = run_contest_alerts(
+                    db, current_ist, contests=upcoming, commit=False
+                )
         except Exception:
-            db.rollback()
             errors += 1
             logger.exception("Unexpected error during contest alerts in run_tick")
             contest_alerts = {"checked": 0, "sent_to": 0, "skipped": "error"}
+
+    # --- e) SINGLE COMMIT at end of tick ---
+    if db.in_transaction():
+        try:
+            db.commit()
+        except Exception:
+            db.rollback()
+            errors += 1
+            logger.exception("Failed committing final tick transaction")
 
     users_checked = len(polled_chat_ids)
     reminders_sent = reminders_due + final_calls_due

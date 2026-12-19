@@ -24,7 +24,7 @@ def _to_ist(dt: datetime) -> datetime:
     return dt.astimezone(IST)
 
 
-def sync_problems_cache(db: Session) -> str:
+def sync_problems_cache(db: Session, *, commit: bool = True) -> str:
     """Fetch full Codeforces problemset and bulk upsert into problems_cache."""
     problems = fetch_problemset()
     if problems is None:
@@ -52,26 +52,44 @@ def sync_problems_cache(db: Session) -> str:
 
         rows = list(rows_by_key.values())
         chunk_size = 500
-        for i in range(0, len(rows), chunk_size):
-            stmt = pg_insert(ProblemCache).values(rows[i : i + chunk_size])
-            upsert_stmt = stmt.on_conflict_do_update(
-                index_elements=[ProblemCache.problem_key],
-                set_={
-                    "name": stmt.excluded.name,
-                    "rating": stmt.excluded.rating,
-                    "tags": stmt.excluded.tags,
-                    "contest_id": stmt.excluded.contest_id,
-                    "index": stmt.excluded.index,
-                    "solved_count": stmt.excluded.solved_count,
-                    "last_synced_at": stmt.excluded.last_synced_at,
-                },
-            )
-            db.execute(upsert_stmt)
-
-        db.commit()
+        if commit:
+            for i in range(0, len(rows), chunk_size):
+                stmt = pg_insert(ProblemCache).values(rows[i : i + chunk_size])
+                upsert_stmt = stmt.on_conflict_do_update(
+                    index_elements=[ProblemCache.problem_key],
+                    set_={
+                        "name": stmt.excluded.name,
+                        "rating": stmt.excluded.rating,
+                        "tags": stmt.excluded.tags,
+                        "contest_id": stmt.excluded.contest_id,
+                        "index": stmt.excluded.index,
+                        "solved_count": stmt.excluded.solved_count,
+                        "last_synced_at": stmt.excluded.last_synced_at,
+                    },
+                )
+                db.execute(upsert_stmt)
+            db.commit()
+        else:
+            with db.begin_nested():
+                for i in range(0, len(rows), chunk_size):
+                    stmt = pg_insert(ProblemCache).values(rows[i : i + chunk_size])
+                    upsert_stmt = stmt.on_conflict_do_update(
+                        index_elements=[ProblemCache.problem_key],
+                        set_={
+                            "name": stmt.excluded.name,
+                            "rating": stmt.excluded.rating,
+                            "tags": stmt.excluded.tags,
+                            "contest_id": stmt.excluded.contest_id,
+                            "index": stmt.excluded.index,
+                            "solved_count": stmt.excluded.solved_count,
+                            "last_synced_at": stmt.excluded.last_synced_at,
+                        },
+                    )
+                    db.execute(upsert_stmt)
         return "synced"
     except Exception:
-        db.rollback()
+        if commit:
+            db.rollback()
         logger.exception("Failed syncing problems_cache")
         return "skipped"
 

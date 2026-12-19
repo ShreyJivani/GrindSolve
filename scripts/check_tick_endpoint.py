@@ -14,12 +14,21 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from fastapi.testclient import TestClient
-from sqlalchemy import select
+from sqlalchemy import event, select
+from sqlalchemy.exc import OperationalError
+from sqlalchemy.pool import NullPool
 
-from app.database import SessionLocal, init_db
+from app.database import (
+    DB_CONNECT_MAX_RETRIES,
+    DB_CONNECT_RETRY_WAIT_SECONDS,
+    SessionLocal,
+    engine,
+    init_db,
+    run_with_db_retry,
+)
 import app.main as main_mod
 from app.models import DailyLog, User
-from app.tick import POLL_DELAY_SECONDS, run_tick
+from app.tick import POLL_DELAY_SECONDS, _fetch_active_users_with_today_log, run_tick
 from app.timeutils import IST
 from scripts._test_lock import test_lock
 from scripts.cleanup_test_data import cleanup_throwaway_data
@@ -55,14 +64,55 @@ def _check_http_tick_background_and_lock() -> None:
 
     try:
         with (
-            patch("app.main.init_db"),
+            patch("app.main.init_db") as spy_init_db,
             patch("app.main.build_application", return_value=fake_tg_app),
             patch("app.main.TICK_SECRET", "cron_test_secret_123"),
         ):
             with TestClient(main_mod.app) as client:
+                # 0. Startup lifespan & GET /health must never wake the database
+                assert spy_init_db.call_count == 0, "lifespan must not call init_db"
+                with patch("app.main.SessionLocal", side_effect=AssertionError("health touched DB")):
+                    r_health = client.get("/health")
+                    assert r_health.status_code == 200 and r_health.json() == {"status": "ok"}
+
                 # 1. Auth check: missing & wrong X-CRON-SECRET rejected
                 assert client.post("/tick").status_code == 401
                 assert client.post("/tick", headers={"X-CRON-SECRET": "wrong"}).status_code == 401
+
+                # 1b. Quiet hours skip immediately without touching DB or spawning tick
+                with (
+                    patch("app.main.SessionLocal", side_effect=AssertionError("quiet hours touched DB")),
+                    patch("app.main._run_tick_sync", side_effect=AssertionError("quiet hours ran tick")),
+                ):
+                    for hh, mm in ((0, 16), (3, 0), (8, 59)):
+                        with patch(
+                            "app.main.current_now_ist",
+                            return_value=datetime(2026, 12, 13, hh, mm, tzinfo=IST),
+                        ):
+                            rq = client.post(
+                                "/tick", headers={"X-CRON-SECRET": "cron_test_secret_123"}
+                            )
+                            assert rq.status_code == 200
+                            assert rq.json() == {"status": "skipped", "reason": "quiet hours"}, (
+                                hh,
+                                mm,
+                                rq.text,
+                            )
+
+                # 1c. Active window boundaries (including 00:00, 00:05 rollover, 00:15, 09:00, 23:59)
+                for hh, mm in ((0, 0), (0, 5), (0, 15), (9, 0), (23, 59)):
+                    ran = threading.Event()
+                    with (
+                        patch(
+                            "app.main.current_now_ist",
+                            return_value=datetime(2026, 12, 13, hh, mm, tzinfo=IST),
+                        ),
+                        patch("app.main._run_tick_sync", side_effect=lambda: (ran.set(), {})[1]),
+                    ):
+                        ra = client.post("/tick", headers={"X-CRON-SECRET": "cron_test_secret_123"})
+                        assert ra.status_code == 200 and ra.text == "ok", (hh, mm, ra.text)
+                        assert ran.wait(timeout=2.0), f"tick did not run at {hh:02d}:{mm:02d} IST"
+                        assert main_mod._wait_for_tick(timeout=2.0)
 
                 # 2. Immediate plain text "ok" + lock blocks concurrent runs
                 started = threading.Event()
@@ -76,7 +126,13 @@ def _check_http_tick_background_and_lock() -> None:
                     release.wait(timeout=5.0)
                     return {"users_polled": 1, "errors": 0}
 
-                with patch("app.main._run_tick_sync", side_effect=slow_tick):
+                with (
+                    patch(
+                        "app.main.current_now_ist",
+                        return_value=datetime(2026, 12, 13, 19, 0, tzinfo=IST),
+                    ),
+                    patch("app.main._run_tick_sync", side_effect=slow_tick),
+                ):
                     t0 = time.monotonic()
                     r1 = client.post("/tick", headers={"X-CRON-SECRET": "cron_test_secret_123"})
                     elapsed = time.monotonic() - t0
@@ -101,7 +157,13 @@ def _check_http_tick_background_and_lock() -> None:
                     raise RuntimeError("boom in background tick")
 
                 handler.records.clear()
-                with patch("app.main._run_tick_sync", side_effect=crashing_tick):
+                with (
+                    patch(
+                        "app.main.current_now_ist",
+                        return_value=datetime(2026, 12, 13, 19, 0, tzinfo=IST),
+                    ),
+                    patch("app.main._run_tick_sync", side_effect=crashing_tick),
+                ):
                     r3 = client.post("/tick", headers={"X-CRON-SECRET": "cron_test_secret_123"})
                     assert r3.status_code == 200 and r3.text == "ok"
                     assert main_mod._wait_for_tick(timeout=5.0)
@@ -121,7 +183,13 @@ def _check_http_tick_background_and_lock() -> None:
                     recovered.set()
                     return {"users_polled": 0, "errors": 0}
 
-                with patch("app.main._run_tick_sync", side_effect=ok_after_crash):
+                with (
+                    patch(
+                        "app.main.current_now_ist",
+                        return_value=datetime(2026, 12, 13, 19, 0, tzinfo=IST),
+                    ),
+                    patch("app.main._run_tick_sync", side_effect=ok_after_crash),
+                ):
                     r4 = client.post("/tick", headers={"X-CRON-SECRET": "cron_test_secret_123"})
                     assert r4.status_code == 200 and r4.text == "ok"
                     assert main_mod._wait_for_tick(timeout=5.0)
@@ -130,6 +198,50 @@ def _check_http_tick_background_and_lock() -> None:
     finally:
         app_logger.removeHandler(handler)
         app_logger.setLevel(old_level)
+
+
+def _check_nullpool_and_cold_start_retry() -> None:
+    assert isinstance(engine.pool, NullPool), type(engine.pool)
+    assert getattr(engine.pool, "_pre_ping", False) is True
+
+    # Retry succeeds on 3rd attempt (after 2 OperationalError failures) with 2s waits
+    sleeps: list[float] = []
+    retries_seen = 0
+    attempts = 0
+
+    def flaky_connect() -> str:
+        nonlocal attempts
+        attempts += 1
+        if attempts < 3:
+            raise OperationalError("SELECT 1", {}, Exception("Neon waking up"))
+        return "awake"
+
+    def on_retry() -> None:
+        nonlocal retries_seen
+        retries_seen += 1
+
+    with patch("app.database.time.sleep", side_effect=lambda s: sleeps.append(s)):
+        result = run_with_db_retry(flaky_connect, operation="test wake", on_retry=on_retry)
+    assert result == "awake" and attempts == 3 and retries_seen == 2
+    assert sleeps == [DB_CONNECT_RETRY_WAIT_SECONDS, DB_CONNECT_RETRY_WAIT_SECONDS], sleeps
+
+    # Gives up after 3 retries (4 attempts total) and logs error
+    sleeps.clear()
+    fail_attempts = 0
+
+    def always_down() -> None:
+        nonlocal fail_attempts
+        fail_attempts += 1
+        raise OperationalError("SELECT 1", {}, Exception("still down"))
+
+    with patch("app.database.time.sleep", side_effect=lambda s: sleeps.append(s)):
+        try:
+            run_with_db_retry(always_down, operation="test down")
+            raise AssertionError("Expected OperationalError")
+        except OperationalError:
+            pass
+    assert fail_attempts == DB_CONNECT_MAX_RETRIES + 1
+    assert sleeps == [DB_CONNECT_RETRY_WAIT_SECONDS] * DB_CONNECT_MAX_RETRIES
 
 
 def _check_error_isolation_logging_and_overnight_rollover() -> None:
@@ -155,12 +267,12 @@ def _check_error_isolation_logging_and_overnight_rollover() -> None:
             db.commit()
 
             # 1. Per-user error isolation + full traceback + summary log
-            def poll_one_crashes(_db, user, day=None):
+            def poll_one_crashes(_db, user, day=None, **kwargs):
                 if user.telegram_chat_id == U1:
                     raise ValueError("simulated per-user poll crash")
                 from app.poller import poll_user as real_poll_user
 
-                return real_poll_user(_db, user, day=day)
+                return real_poll_user(_db, user, day=day, **kwargs)
 
             pair_12 = lambda session: [session.get(User, U1), session.get(User, U2)]
             sleep_calls: list[float] = []
@@ -267,6 +379,54 @@ def _check_error_isolation_logging_and_overnight_rollover() -> None:
                 assert u3_after is not None and u3_after.current_streak == 5
                 assert l4 is not None and l4.status == "MISSED"
                 assert u4_after is not None and u4_after.current_streak == 0
+
+            # 3. Single JOIN query excludes COMPLETED users with no unclosed old logs, and tick commits ONCE
+            dec15 = date(2026, 12, 15)
+            db.add(DailyLog(telegram_chat_id=U1, log_date=dec15, status="COMPLETED", problems_solved_count=1))
+            db.add(DailyLog(telegram_chat_id=U2, log_date=dec15, status="PENDING", problems_solved_count=0))
+            db.commit()
+
+            joined_rows = _fetch_active_users_with_today_log(db, dec15)
+            joined_ids = {u.telegram_chat_id for u, _ in joined_rows}
+            assert U1 not in joined_ids, f"COMPLETED user {U1} should be excluded by single query"
+            assert U2 in joined_ids
+
+            select_count = 0
+
+            def count_selects(conn, cursor, statement, parameters, context, executemany):
+                nonlocal select_count
+                if statement.lstrip().upper().startswith("SELECT"):
+                    select_count += 1
+
+            commit_count = 0
+            orig_commit = db.commit
+
+            def count_commits():
+                nonlocal commit_count
+                commit_count += 1
+                return orig_commit()
+
+            event.listen(engine, "before_cursor_execute", count_selects)
+            try:
+                with (
+                    patch("app.tick._get_active_users", side_effect=pair_12),
+                    patch("app.poller.fetch_recent_submissions", return_value=[]),
+                    patch("app.tick.cache_needs_sync", return_value=False),
+                    patch("app.tick.fetch_upcoming_contests", return_value=[]),
+                    patch("app.tick.send_message", return_value="ok"),
+                    patch.object(db, "commit", side_effect=count_commits),
+                ):
+                    run_tick(
+                        db,
+                        now_ist=datetime(2026, 12, 15, 19, 0, tzinfo=IST),
+                        dry_run_messages=False,
+                    )
+            finally:
+                event.remove(engine, "before_cursor_execute", count_selects)
+
+            # Batched tick: 1 today-log query + 1 old-logs query + 1 solved_problems query = 3 SELECTs, 1 commit!
+            assert select_count == 3, f"Expected 3 batched SELECTs, got {select_count}"
+            assert commit_count == 1, f"Expected 1 commit at end of tick, got {commit_count}"
     finally:
         tick_logger.removeHandler(handler)
         tick_logger.setLevel(old_level)
@@ -278,6 +438,7 @@ def _main() -> int:
         cleanup_throwaway_data(db, chat_ids=TEST_IDS, verbose=False)
 
     try:
+        _check_nullpool_and_cold_start_retry()
         _check_http_tick_background_and_lock()
         _check_error_isolation_logging_and_overnight_rollover()
         print("ALL TICK ENDPOINT CHECKS PASSED")
