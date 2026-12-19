@@ -17,6 +17,7 @@ from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 from telegram import BotCommand, MenuButtonCommands, Update
 
+from app.admin import api_router as admin_api_router, page_router as admin_page_router
 from app.bot import build_application
 from app.config import PUBLIC_URL, TICK_SECRET, WEBHOOK_SECRET, settings  # noqa: F401
 from app.database import SessionLocal, init_db, run_with_db_retry  # noqa: F401
@@ -130,7 +131,28 @@ app = FastAPI(
     title="GrindSolve - Codeforces Streak & Accountability Bot",
     lifespan=lifespan,
 )
+
+
+@app.middleware("http")
+async def admin_noindex_header(request: Request, call_next: Any) -> Any:
+    """Attach X-Robots-Tag: noindex to all admin panel, auth, API, and static admin responses."""
+    response = await call_next(request)
+    path = request.url.path
+    if (
+        path == "/admin"
+        or path.startswith("/admin/")
+        or path.startswith("/api/admin/")
+        or path.startswith("/static/admin/")
+    ):
+        response.headers["X-Robots-Tag"] = "noindex"
+        if path == "/admin" or path.startswith("/admin/") or path.startswith("/api/admin/"):
+            response.headers.setdefault("Cache-Control", "no-store")
+    return response
+
+
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+app.include_router(admin_page_router)
+app.include_router(admin_api_router)
 
 
 @app.get("/")

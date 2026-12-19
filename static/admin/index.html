@@ -1,0 +1,219 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex, nofollow">
+  <meta name="theme-color" content="#0d1117">
+  <title>GrindSolve Admin</title>
+  <link rel="icon" type="image/png" href="/static/icons/icon-192.png">
+  <link rel="stylesheet" href="/static/style.css">
+  <link rel="stylesheet" href="/static/admin/admin.css">
+  <script src="/static/admin/admin.js" defer></script>
+</head>
+<body>
+  <div class="container admin-container">
+    <header class="topbar admin-topbar">
+      <div class="brand-group">
+        <span class="brand-badge" aria-hidden="true">G</span>
+        <div>
+          <h1 class="brand-title">GrindSolve Admin</h1>
+          <p class="brand-subtitle">Manage registered users and settings</p>
+        </div>
+      </div>
+      <div class="topbar-actions">
+        <button id="open-add-btn" type="button" class="primary-btn">+ Add user</button>
+        <button id="logout-btn" type="button" class="secondary-btn">Logout</button>
+      </div>
+    </header>
+
+    <div id="global-alert" class="alert hidden" role="status" aria-live="polite"></div>
+
+    <section class="card admin-panel">
+      <div class="toolbar">
+        <div class="search-wrap">
+          <label for="search-input" class="sr-only">Search by handle</label>
+          <input
+            id="search-input"
+            type="search"
+            maxlength="64"
+            placeholder="Search by handle..."
+            autocomplete="off"
+          >
+        </div>
+        <div class="toolbar-meta">
+          <span id="user-count" class="muted-note">0 users</span>
+          <button id="refresh-btn" type="button" class="secondary-btn btn-sm">Refresh</button>
+        </div>
+      </div>
+
+      <div class="table-scroll">
+        <table class="users-table" aria-label="Registered users">
+          <thead>
+            <tr>
+              <th>Handle</th>
+              <th>Chat ID</th>
+              <th>Account</th>
+              <th>Today</th>
+              <th>Streak</th>
+              <th>Last Solve (IST)</th>
+            </tr>
+          </thead>
+          <tbody id="users-tbody">
+            <tr>
+              <td colspan="6" class="empty-row">Loading users...</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+  </div>
+
+  <!-- Edit User Side Panel / Modal -->
+  <div id="edit-backdrop" class="modal-backdrop hidden" role="presentation">
+    <aside
+      id="edit-panel"
+      class="card drawer"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="edit-title"
+    >
+      <div class="dialog-header">
+        <div>
+          <h2 id="edit-title" class="dialog-title">Edit user</h2>
+          <p id="edit-subtitle" class="muted-note"></p>
+        </div>
+        <button id="edit-close-btn" type="button" class="icon-btn" aria-label="Close">×</button>
+      </div>
+
+      <div id="edit-alert" class="alert hidden" role="alert"></div>
+
+      <form id="edit-form" class="admin-form" novalidate>
+        <div class="field-grid">
+          <div class="field">
+            <label for="edit-min-rating">Min rating (0 or 800–3500)</label>
+            <input id="edit-min-rating" type="number" min="0" max="3500" step="1" required>
+          </div>
+          <div class="field">
+            <label for="edit-daily-target">Daily target (1–10)</label>
+            <input id="edit-daily-target" type="number" min="1" max="10" step="1" required>
+          </div>
+          <div class="field">
+            <label for="edit-reminder-start">Reminder start (IST)</label>
+            <select id="edit-reminder-start" required></select>
+          </div>
+          <div class="field">
+            <label for="edit-reminder-interval">Reminder frequency</label>
+            <select id="edit-reminder-interval" required>
+              <option value="30">Every 30 min</option>
+              <option value="60">Every 1 h</option>
+              <option value="90">Every 1 h 30 min</option>
+              <option value="120">Every 2 h</option>
+              <option value="180">Every 3 h</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="edit-final-call">Final-call time (IST)</label>
+            <select id="edit-final-call" required></select>
+          </div>
+          <div class="field">
+            <label for="edit-current-streak">Current streak</label>
+            <input id="edit-current-streak" type="number" min="0" max="10000" step="1" required>
+          </div>
+        </div>
+
+        <div class="field">
+          <label for="edit-buddy-id">Buddy chat ID (leave blank to clear)</label>
+          <input id="edit-buddy-id" type="text" inputmode="numeric" placeholder="None">
+        </div>
+
+        <div class="checkbox-group">
+          <label class="checkbox-row" for="edit-is-active">
+            <input id="edit-is-active" type="checkbox">
+            <span>Active</span>
+          </label>
+          <label class="checkbox-row" for="edit-count-repeats">
+            <input id="edit-count-repeats" type="checkbox">
+            <span>Count repeated problems</span>
+          </label>
+          <label class="checkbox-row" for="edit-count-attempts">
+            <input id="edit-count-attempts" type="checkbox">
+            <span>Count wrong attempts</span>
+          </label>
+        </div>
+
+        <div class="drawer-meta muted-note" id="edit-meta"></div>
+
+        <div class="dialog-actions">
+          <button id="save-user-btn" type="submit" class="primary-btn">Save</button>
+          <button id="test-msg-btn" type="button" class="secondary-btn">Send test message</button>
+          <button id="open-delete-btn" type="button" class="danger-btn">Delete</button>
+        </div>
+      </form>
+    </aside>
+  </div>
+
+  <!-- Add User Modal -->
+  <div id="add-backdrop" class="modal-backdrop hidden" role="presentation">
+    <section
+      id="add-modal"
+      class="card modal"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="add-title"
+    >
+      <div class="dialog-header">
+        <h2 id="add-title" class="dialog-title">Add user</h2>
+        <button id="add-close-btn" type="button" class="icon-btn" aria-label="Close">×</button>
+      </div>
+
+      <div id="add-alert" class="alert hidden" role="alert"></div>
+
+      <form id="add-form" class="admin-form" novalidate>
+        <div class="field">
+          <label for="add-chat-id">Telegram chat ID</label>
+          <input id="add-chat-id" type="text" inputmode="numeric" placeholder="e.g. 123456789" required>
+        </div>
+        <div class="field">
+          <label for="add-handle">Codeforces handle</label>
+          <input id="add-handle" type="text" maxlength="24" placeholder="e.g. tourist" required>
+        </div>
+        <div class="dialog-actions">
+          <button id="create-user-btn" type="submit" class="primary-btn">Create user</button>
+          <button id="add-cancel-btn" type="button" class="secondary-btn">Cancel</button>
+        </div>
+      </form>
+    </section>
+  </div>
+
+  <!-- Delete Confirmation Modal -->
+  <div id="delete-backdrop" class="modal-backdrop hidden" role="presentation">
+    <section
+      id="delete-modal"
+      class="card modal"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="delete-title"
+    >
+      <div class="dialog-header">
+        <h2 id="delete-title" class="dialog-title">Delete user</h2>
+        <button id="delete-close-btn" type="button" class="icon-btn" aria-label="Close">×</button>
+      </div>
+
+      <p id="delete-warning" class="delete-warning"></p>
+      <div id="delete-alert" class="alert hidden" role="alert"></div>
+
+      <form id="delete-form" class="admin-form" novalidate>
+        <div class="field">
+          <label for="delete-confirm-input">Type the user's handle to confirm</label>
+          <input id="delete-confirm-input" type="text" autocomplete="off" required>
+        </div>
+        <div class="dialog-actions">
+          <button id="confirm-delete-btn" type="submit" class="danger-btn" disabled>Delete permanently</button>
+          <button id="delete-cancel-btn" type="button" class="secondary-btn">Cancel</button>
+        </div>
+      </form>
+    </section>
+  </div>
+</body>
+</html>

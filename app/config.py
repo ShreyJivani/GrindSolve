@@ -27,6 +27,8 @@ class Settings:
     webhook_base_url: str
     webhook_secret: str
     public_url: str
+    admin_password: str
+    session_secret: str
 
 
 def load_settings() -> Settings:
@@ -37,6 +39,8 @@ def load_settings() -> Settings:
     webhook_base_url = os.getenv("WEBHOOK_BASE_URL", "").strip()
     webhook_secret = os.getenv("WEBHOOK_SECRET", "").strip()
     public_url = os.getenv("PUBLIC_URL", "").strip().rstrip("/")
+    admin_password = os.getenv("ADMIN_PASSWORD", "").strip()
+    session_secret = os.getenv("SESSION_SECRET", "").strip()
 
     missing: list[str] = []
     if not telegram_bot_token:
@@ -59,6 +63,8 @@ def load_settings() -> Settings:
         webhook_base_url=webhook_base_url,
         webhook_secret=webhook_secret,
         public_url=public_url,
+        admin_password=admin_password,
+        session_secret=session_secret,
     )
 
 
@@ -66,3 +72,5 @@ settings = load_settings()
 TICK_SECRET = settings.tick_secret
 WEBHOOK_SECRET = settings.webhook_secret
 PUBLIC_URL = settings.public_url
+ADMIN_PASSWORD = settings.admin_password
+SESSION_SECRET = settings.session_secret

@@ -1,0 +1,44 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex, nofollow">
+  <meta name="theme-color" content="#0d1117">
+  <title>GrindSolve Admin — Sign In</title>
+  <link rel="icon" type="image/png" href="/static/icons/icon-192.png">
+  <link rel="stylesheet" href="/static/style.css">
+  <link rel="stylesheet" href="/static/admin/admin.css">
+  <script src="/static/admin/login.js" defer></script>
+</head>
+<body>
+  <main class="login-shell">
+    <section class="card login-card">
+      <div class="brand-group login-brand">
+        <span class="brand-badge" aria-hidden="true">G</span>
+        <div>
+          <h1 class="brand-title">GrindSolve Admin</h1>
+          <p class="brand-subtitle">Private management console</p>
+        </div>
+      </div>
+
+      <div id="login-alert" class="alert hidden" role="alert"></div>
+
+      <form id="login-form" class="admin-form" novalidate>
+        <div class="field">
+          <label for="password-input">Admin password</label>
+          <input
+            id="password-input"
+            type="password"
+            name="password"
+            autocomplete="current-password"
+            placeholder="Enter admin password"
+            required
+          >
+        </div>
+        <button id="login-btn" type="submit" class="primary-btn full-btn">Sign in</button>
+      </form>
+    </section>
+  </main>
+</body>
+</html>
