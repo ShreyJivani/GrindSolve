@@ -95,19 +95,45 @@ def _cf_get(
     return True, payload.get("result")
 
 
-def verify_handle(handle: str) -> Literal["valid", "not_found", "error"]:
-    """Check whether a Codeforces handle exists via user.info."""
-    cleaned = handle.strip()
-    if not cleaned:
-        return "not_found"
+def fetch_user_info(handle: str) -> dict[str, Any]:
+    """Fetch Codeforces user.info via the shared throttled client (10s timeout, never raises).
 
-    ok, data = _cf_get("user.info", {"handles": cleaned})
+    Returns {"status": "valid" | "not_found" | "error", "handle": str, "rating": int | None}.
+    """
+    cleaned = handle.strip() if isinstance(handle, str) else ""
+    if not cleaned:
+        return {"status": "not_found", "handle": "", "rating": None}
+
+    try:
+        ok, data = _cf_get("user.info", {"handles": cleaned}, timeout=CF_TIMEOUT_SECONDS)
+    except Exception as exc:
+        logger.warning("Unexpected error in fetch_user_info (%s)", type(exc).__name__)
+        return {"status": "error", "handle": cleaned, "rating": None}
+
     if ok:
-        if isinstance(data, list) and len(data) > 0:
-            return "valid"
-        return "not_found"
+        if isinstance(data, list) and len(data) > 0 and isinstance(data[0], dict):
+            user_obj = data[0]
+            canonical = str(user_obj.get("handle") or cleaned).strip() or cleaned
+            raw_rating = user_obj.get("rating")
+            rating = (
+                raw_rating
+                if isinstance(raw_rating, int) and not isinstance(raw_rating, bool)
+                else None
+            )
+            return {"status": "valid", "handle": canonical, "rating": rating}
+        return {"status": "not_found", "handle": cleaned, "rating": None}
 
     if "not found" in str(data).lower():
+        return {"status": "not_found", "handle": cleaned, "rating": None}
+    return {"status": "error", "handle": cleaned, "rating": None}
+
+
+def verify_handle(handle: str) -> Literal["valid", "not_found", "error"]:
+    """Check whether a Codeforces handle exists via user.info."""
+    status = fetch_user_info(handle)["status"]
+    if status == "valid":
+        return "valid"
+    if status == "not_found":
         return "not_found"
     return "error"
 

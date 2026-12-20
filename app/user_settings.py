@@ -64,6 +64,31 @@ def format_minute(minute: int) -> str:
     return f"{hour12}:{rem:02d} {period}"
 
 
+def format_minute_short(minute: int) -> str:
+    """Format minutes since midnight (0..1439) as '6 PM' on the hour or '6:30 PM'."""
+    if not _is_strict_int(minute) or minute < 0 or minute >= 1440:
+        raise ValueError(f"Invalid minute of day: {minute!r}")
+    hour24, rem = divmod(minute, 60)
+    period = "AM" if hour24 < 12 else "PM"
+    hour12 = hour24 % 12
+    if hour12 == 0:
+        hour12 = 12
+    if rem == 0:
+        return f"{hour12} {period}"
+    return f"{hour12}:{rem:02d} {period}"
+
+
+def auto_min_rating_for_cf_rating(rating: int | None) -> int:
+    """Map a user's Codeforces rating to automatic streak min_rating."""
+    if not _is_strict_int(rating) or rating < 1200:
+        return 800
+    if rating <= 1599:
+        return 1000
+    if rating <= 1899:
+        return 1200
+    return 1400
+
+
 def describe_interval(minutes: int) -> str:
     """Format a reminder interval in minutes as e.g. 'every 1 h 30 min'."""
     if not _is_strict_int(minutes) or minutes <= 0:

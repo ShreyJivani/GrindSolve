@@ -25,10 +25,33 @@ from app.messages import (
     reminder_message,
 )
 from app.models import DailyLog, ProblemCache, User
+from app.onboarding import (
+    MODE_CREATE,
+    MODE_SWITCH,
+    MODE_UPDATE,
+    OB_ANSWERS_KEY,
+    OB_CANDIDATE_KEY,
+    OB_MODE_KEY,
+    OB_STATE_KEY,
+    OB_TRIES_KEY,
+    ONBOARDING_DEFAULTS,
+    Q1_OPTIONS,
+    Q2_OPTIONS,
+    Q3_OPTIONS,
+    STATE_AWAIT_HANDLE,
+    STATE_CHOOSE_MODE,
+    STATE_CONFIRM_HANDLE,
+    STATE_Q1,
+    STATE_Q2,
+    STATE_Q3,
+    clear_onboarding_state,
+    finalize_onboarding_sync,
+)
 from app.poller import poll_user
 from app.telegram_send import send_message
 from app.timeutils import now_ist as current_now_ist, today_ist
 from app.ui import (
+    BOTTOM_KEYBOARD,
     build_action_result,
     build_buddy_invite_link_screen,
     build_buddy_remove_confirm_screen,
@@ -37,6 +60,12 @@ from app.ui import (
     build_daily_goal_screen,
     build_error_screen,
     build_main_menu,
+    build_onboarding_all_set_screen,
+    build_onboarding_ask_handle_screen,
+    build_onboarding_choice_screen,
+    build_onboarding_q1_screen,
+    build_onboarding_q2_screen,
+    build_onboarding_q3_screen,
     build_recommend_empty_screen,
     build_recommend_problem_screen,
     build_recommend_range_screen,
@@ -88,7 +117,252 @@ class CallbackOutcome:
     alert: str | None = None
     show_alert: bool = False
     notify: tuple[int, str] | None = None
+    send_bottom_keyboard: bool = False
     handled: bool = True
+
+
+_STALE_ONBOARDING_ALERT = "That setup step has expired. Send /start or /menu to continue."
+_VALID_Q2_VALUES = {m for m, _ in Q2_OPTIONS}
+_VALID_Q3_VALUES = {m for m, _ in Q3_OPTIONS}
+
+
+def _stale_onboarding_outcome() -> CallbackOutcome:
+    return CallbackOutcome(alert=_STALE_ONBOARDING_ALERT, show_alert=False)
+
+
+def _handle_onboarding_callback_sync(
+    chat_id: int,
+    from_user_id: int,
+    data: str,
+    user_data: dict[str, Any] | None,
+) -> CallbackOutcome:
+    """Process ob:* (and legacy start:reg) callbacks safely with stale-state protection."""
+    if chat_id != from_user_id:
+        return CallbackOutcome(
+            alert="This menu only responds to its chat owner.",
+            show_alert=True,
+        )
+
+    if data in ("ob:go", "start:reg"):
+        with SessionLocal() as db:
+            user = db.get(User, chat_id)
+            if user is not None and user.cf_handle:
+                clear_onboarding_state(user_data)
+                text, markup = _load_main_menu_for_user(db, user)
+                return CallbackOutcome(text=text, markup=markup)
+        if isinstance(user_data, dict):
+            user_data.pop(OB_CANDIDATE_KEY, None)
+            user_data.pop(OB_ANSWERS_KEY, None)
+            user_data[OB_MODE_KEY] = MODE_CREATE
+            user_data[OB_STATE_KEY] = STATE_AWAIT_HANDLE
+            user_data[OB_TRIES_KEY] = 0
+        text, markup = build_onboarding_ask_handle_screen()
+        return CallbackOutcome(text=text, markup=markup)
+
+    if data == "ob:cancel":
+        mode = user_data.get(OB_MODE_KEY) if isinstance(user_data, dict) else None
+        clear_onboarding_state(user_data)
+        if mode == MODE_UPDATE:
+            return CallbackOutcome(
+                text="Setup canceled. Your current settings are unchanged.",
+                markup=InlineKeyboardMarkup([]),
+            )
+        return CallbackOutcome(
+            text="Setup canceled. Send /start anytime to begin again.",
+            markup=InlineKeyboardMarkup([]),
+        )
+
+    if data == "ob:change":
+        with SessionLocal() as db:
+            user = db.get(User, chat_id)
+            if user is None or not user.cf_handle:
+                text, markup = build_unregistered_screen()
+                return CallbackOutcome(text=text, markup=markup)
+        if isinstance(user_data, dict):
+            user_data.pop(OB_CANDIDATE_KEY, None)
+            user_data.pop(OB_ANSWERS_KEY, None)
+            user_data[OB_MODE_KEY] = MODE_UPDATE
+            user_data[OB_STATE_KEY] = STATE_CHOOSE_MODE
+        text, markup = build_onboarding_choice_screen()
+        return CallbackOutcome(text=text, markup=markup)
+
+    if not isinstance(user_data, dict):
+        return _stale_onboarding_outcome()
+
+    state = user_data.get(OB_STATE_KEY)
+    mode = user_data.get(OB_MODE_KEY)
+    candidate = user_data.get(OB_CANDIDATE_KEY)
+    answers = user_data.get(OB_ANSWERS_KEY)
+    if not isinstance(answers, dict):
+        answers = {}
+
+    if data == "ob:retype":
+        if mode not in (MODE_CREATE, MODE_SWITCH) or state not in (
+            STATE_CONFIRM_HANDLE,
+            STATE_CHOOSE_MODE,
+            STATE_AWAIT_HANDLE,
+        ):
+            return _stale_onboarding_outcome()
+        user_data.pop(OB_CANDIDATE_KEY, None)
+        user_data.pop(OB_ANSWERS_KEY, None)
+        user_data[OB_STATE_KEY] = STATE_AWAIT_HANDLE
+        text, markup = build_onboarding_ask_handle_screen()
+        return CallbackOutcome(text=text, markup=markup)
+
+    if data == "ob:yes":
+        if state != STATE_CONFIRM_HANDLE or not isinstance(candidate, dict) or not candidate.get("handle"):
+            return _stale_onboarding_outcome()
+        user_data[OB_STATE_KEY] = STATE_CHOOSE_MODE
+        text, markup = build_onboarding_choice_screen()
+        return CallbackOutcome(text=text, markup=markup)
+
+    has_valid_target = mode == MODE_UPDATE or (
+        mode in (MODE_CREATE, MODE_SWITCH)
+        and isinstance(candidate, dict)
+        and bool(candidate.get("handle"))
+    )
+
+    if data == "ob:def":
+        if state != STATE_CHOOSE_MODE or not has_valid_target:
+            return _stale_onboarding_outcome()
+        status, user_obj, msg, created_new = finalize_onboarding_sync(
+            chat_id,
+            mode=str(mode),
+            candidate=candidate if isinstance(candidate, dict) else None,
+            daily_target=ONBOARDING_DEFAULTS["daily_target"],
+            reminder_start_minute=ONBOARDING_DEFAULTS["reminder_start_minute"],
+            final_call_minute=ONBOARDING_DEFAULTS["final_call_minute"],
+        )
+        if status == "ok" and user_obj is not None:
+            clear_onboarding_state(user_data)
+            text, markup = build_onboarding_all_set_screen(user_obj)
+            return CallbackOutcome(
+                text=text,
+                markup=markup,
+                send_bottom_keyboard=created_new,
+            )
+        if status == "taken":
+            user_data.pop(OB_CANDIDATE_KEY, None)
+            user_data[OB_STATE_KEY] = STATE_AWAIT_HANDLE
+            text, markup = build_onboarding_ask_handle_screen(msg)
+            return CallbackOutcome(text=text, markup=markup, alert=msg, show_alert=True)
+        if status == "cf_error":
+            choice_text, choice_markup = build_onboarding_choice_screen()
+            return CallbackOutcome(
+                text=f"⚠️ {html.escape(msg)}\n\n{choice_text}",
+                markup=choice_markup,
+                alert=msg,
+                show_alert=True,
+            )
+        return CallbackOutcome(alert=msg, show_alert=True)
+
+    if data == "ob:qs":
+        if state != STATE_CHOOSE_MODE or not has_valid_target:
+            return _stale_onboarding_outcome()
+        user_data[OB_STATE_KEY] = STATE_Q1
+        user_data[OB_ANSWERS_KEY] = {}
+        text, markup = build_onboarding_q1_screen()
+        return CallbackOutcome(text=text, markup=markup)
+
+    if data == "ob:q1:back":
+        if state != STATE_Q1 or not has_valid_target:
+            return _stale_onboarding_outcome()
+        user_data[OB_STATE_KEY] = STATE_CHOOSE_MODE
+        text, markup = build_onboarding_choice_screen()
+        return CallbackOutcome(text=text, markup=markup)
+
+    if data.startswith("ob:q1:"):
+        if state != STATE_Q1 or not has_valid_target:
+            return _stale_onboarding_outcome()
+        try:
+            target = int(data[len("ob:q1:") :])
+        except ValueError:
+            return _stale_onboarding_outcome()
+        if target not in Q1_OPTIONS:
+            return _stale_onboarding_outcome()
+        answers["daily_target"] = target
+        user_data[OB_ANSWERS_KEY] = answers
+        user_data[OB_STATE_KEY] = STATE_Q2
+        text, markup = build_onboarding_q2_screen(selected=answers.get("reminder_start_minute"))
+        return CallbackOutcome(text=text, markup=markup)
+
+    if data == "ob:q2:back":
+        if state != STATE_Q2 or not has_valid_target:
+            return _stale_onboarding_outcome()
+        user_data[OB_STATE_KEY] = STATE_Q1
+        text, markup = build_onboarding_q1_screen(selected=answers.get("daily_target"))
+        return CallbackOutcome(text=text, markup=markup)
+
+    if data.startswith("ob:q2:"):
+        if state != STATE_Q2 or not has_valid_target:
+            return _stale_onboarding_outcome()
+        try:
+            start_min = int(data[len("ob:q2:") :])
+        except ValueError:
+            return _stale_onboarding_outcome()
+        if start_min not in _VALID_Q2_VALUES:
+            return _stale_onboarding_outcome()
+        answers["reminder_start_minute"] = start_min
+        user_data[OB_ANSWERS_KEY] = answers
+        user_data[OB_STATE_KEY] = STATE_Q3
+        text, markup = build_onboarding_q3_screen(selected=answers.get("final_call_minute"))
+        return CallbackOutcome(text=text, markup=markup)
+
+    if data == "ob:q3:back":
+        if state != STATE_Q3 or not has_valid_target:
+            return _stale_onboarding_outcome()
+        user_data[OB_STATE_KEY] = STATE_Q2
+        text, markup = build_onboarding_q2_screen(selected=answers.get("reminder_start_minute"))
+        return CallbackOutcome(text=text, markup=markup)
+
+    if data.startswith("ob:q3:"):
+        if state != STATE_Q3 or not has_valid_target:
+            return _stale_onboarding_outcome()
+        try:
+            final_min = int(data[len("ob:q3:") :])
+        except ValueError:
+            return _stale_onboarding_outcome()
+        if final_min not in _VALID_Q3_VALUES:
+            return _stale_onboarding_outcome()
+        daily_target = answers.get("daily_target")
+        start_min = answers.get("reminder_start_minute")
+        if daily_target not in Q1_OPTIONS or start_min not in _VALID_Q2_VALUES:
+            return _stale_onboarding_outcome()
+        answers["final_call_minute"] = final_min
+        user_data[OB_ANSWERS_KEY] = answers
+
+        status, user_obj, msg, created_new = finalize_onboarding_sync(
+            chat_id,
+            mode=str(mode),
+            candidate=candidate if isinstance(candidate, dict) else None,
+            daily_target=int(daily_target),
+            reminder_start_minute=int(start_min),
+            final_call_minute=final_min,
+        )
+        if status == "ok" and user_obj is not None:
+            clear_onboarding_state(user_data)
+            text, markup = build_onboarding_all_set_screen(user_obj)
+            return CallbackOutcome(
+                text=text,
+                markup=markup,
+                send_bottom_keyboard=created_new,
+            )
+        if status == "taken":
+            user_data.pop(OB_CANDIDATE_KEY, None)
+            user_data[OB_STATE_KEY] = STATE_AWAIT_HANDLE
+            text, markup = build_onboarding_ask_handle_screen(msg)
+            return CallbackOutcome(text=text, markup=markup, alert=msg, show_alert=True)
+        if status == "cf_error":
+            q3_text, q3_markup = build_onboarding_q3_screen(selected=final_min)
+            return CallbackOutcome(
+                text=f"⚠️ {html.escape(msg)}\n\n{q3_text}",
+                markup=q3_markup,
+                alert=msg,
+                show_alert=True,
+            )
+        return CallbackOutcome(alert=msg, show_alert=True)
+
+    return _stale_onboarding_outcome()
 
 
 def _load_main_menu_for_user(db: Any, user: User) -> tuple[str, InlineKeyboardMarkup]:
@@ -265,10 +539,6 @@ def _process_callback_sync(
             return CallbackOutcome(text=text, markup=markup)
 
         # --- Navigation & Home / Menu actions ---
-        if data == "start:reg":
-            text, markup = build_unregistered_screen()
-            return CallbackOutcome(text=text, markup=markup)
-
         if data == "m:home":
             text, markup = _load_main_menu_for_user(db, user)
             return CallbackOutcome(text=text, markup=markup)
@@ -678,13 +948,23 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             await _render_to_query(query, context.bot, chat_id, text, markup)
             return
 
-        outcome = await asyncio.to_thread(
-            _process_callback_sync,
-            chat_id,
-            from_user_id,
-            first_name,
-            data,
-        )
+        user_data = getattr(context, "user_data", None)
+        if data.startswith("ob:") or data == "start:reg":
+            outcome = await asyncio.to_thread(
+                _handle_onboarding_callback_sync,
+                chat_id,
+                from_user_id,
+                data,
+                user_data,
+            )
+        else:
+            outcome = await asyncio.to_thread(
+                _process_callback_sync,
+                chat_id,
+                from_user_id,
+                first_name,
+                data,
+            )
 
         if outcome.alert is not None:
             await _safe_answer(outcome.alert, show_alert=outcome.show_alert)
@@ -693,6 +973,13 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 
         if outcome.text is not None and outcome.markup is not None:
             await _render_to_query(query, context.bot, chat_id, outcome.text, outcome.markup)
+
+        if outcome.send_bottom_keyboard:
+            await context.bot.send_message(
+                chat_id=chat_id,
+                text="Quick buttons are ready at the bottom ⬇️",
+                reply_markup=BOTTOM_KEYBOARD,
+            )
 
         if outcome.notify is not None:
             inviter_chat_id, notify_text = outcome.notify

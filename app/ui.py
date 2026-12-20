@@ -6,8 +6,17 @@ from urllib.parse import quote
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, ReplyKeyboardMarkup
 
-from app.messages import no_recommend_message, recommend_problem_message, welcome_message
+from app.messages import (
+    no_recommend_message,
+    onboarding_all_set_message,
+    onboarding_ask_handle_message,
+    onboarding_confirm_handle_message,
+    onboarding_setup_choice_message,
+    recommend_problem_message,
+    welcome_message,
+)
 from app.models import User
+from app.onboarding import Q1_OPTIONS, Q2_OPTIONS, Q3_OPTIONS
 from app.user_settings import (
     ALLOWED_DIVS,
     RATING_PRESETS,
@@ -83,24 +92,146 @@ def build_reminder_markup() -> InlineKeyboardMarkup:
 
 
 def build_welcome_new_screen() -> tuple[str, InlineKeyboardMarkup]:
-    """Build onboarding screen for new unregistered users with URL-less register guide button."""
+    """Build onboarding welcome screen for brand-new unregistered users."""
     return (
         welcome_message(),
-        InlineKeyboardMarkup(
-            [[InlineKeyboardButton("📝 How to register", callback_data="start:reg")]]
-        ),
+        InlineKeyboardMarkup([[InlineKeyboardButton("Let's go", callback_data="ob:go")]]),
     )
 
 
 def build_unregistered_screen() -> tuple[str, InlineKeyboardMarkup]:
-    """Build prompt asking an unregistered user to run /register first."""
-    text = (
-        "ℹ️ <b>Please /register your Codeforces handle first.</b>\n\n"
-        "Send:\n"
-        "<code>/register your_codeforces_handle</code>\n\n"
-        "Once linked, tap /menu anytime for your dashboard, recommendations, and settings."
+    """Build friendly nudge asking an unregistered user to start setup."""
+    text = "You're not set up yet — it takes under a minute to link your Codeforces account."
+    return (
+        text,
+        InlineKeyboardMarkup([[InlineKeyboardButton("Let's go", callback_data="ob:go")]]),
     )
-    return text, InlineKeyboardMarkup([])
+
+
+def build_onboarding_ask_handle_screen(
+    prompt_text: str | None = None,
+) -> tuple[str, InlineKeyboardMarkup]:
+    """Prompt for Codeforces handle with a Cancel button."""
+    text = prompt_text if prompt_text is not None else onboarding_ask_handle_message()
+    return (
+        text,
+        InlineKeyboardMarkup([[InlineKeyboardButton("Cancel", callback_data="ob:cancel")]]),
+    )
+
+
+def build_onboarding_confirm_screen(
+    handle: str, rating: int | None
+) -> tuple[str, InlineKeyboardMarkup]:
+    """Build handle confirmation prompt with Yes/No buttons."""
+    return (
+        onboarding_confirm_handle_message(handle, rating),
+        InlineKeyboardMarkup(
+            [
+                [
+                    InlineKeyboardButton("Yes, that's me", callback_data="ob:yes"),
+                    InlineKeyboardButton("No, retype", callback_data="ob:retype"),
+                ]
+            ]
+        ),
+    )
+
+
+def build_onboarding_choice_screen() -> tuple[str, InlineKeyboardMarkup]:
+    """Build the two-button setup choice screen."""
+    return (
+        onboarding_setup_choice_message(),
+        InlineKeyboardMarkup(
+            [
+                [InlineKeyboardButton("⚡ Use defaults (recommended)", callback_data="ob:def")],
+                [InlineKeyboardButton("🛠 Quick setup", callback_data="ob:qs")],
+            ]
+        ),
+    )
+
+
+def build_onboarding_q1_screen(selected: int | None = None) -> tuple[str, InlineKeyboardMarkup]:
+    """Quick setup Q1: daily target (1 / 2 / 3) plus Back."""
+    buttons = [
+        InlineKeyboardButton(
+            f"✅ {n}" if selected == n else str(n),
+            callback_data=f"ob:q1:{n}",
+        )
+        for n in Q1_OPTIONS
+    ]
+    return (
+        "How many problems a day?",
+        InlineKeyboardMarkup(
+            [
+                buttons,
+                [InlineKeyboardButton("⬅ Back", callback_data="ob:q1:back")],
+            ]
+        ),
+    )
+
+
+def build_onboarding_q2_screen(selected: int | None = None) -> tuple[str, InlineKeyboardMarkup]:
+    """Quick setup Q2: reminder start time (4 PM / 6 PM / 8 PM IST) plus Back."""
+    buttons = [
+        InlineKeyboardButton(
+            f"✅ {label}" if selected == mins else label,
+            callback_data=f"ob:q2:{mins}",
+        )
+        for mins, label in Q2_OPTIONS
+    ]
+    return (
+        "When should I start reminding you? (IST)",
+        InlineKeyboardMarkup(
+            [
+                buttons,
+                [InlineKeyboardButton("⬅ Back", callback_data="ob:q2:back")],
+            ]
+        ),
+    )
+
+
+def build_onboarding_q3_screen(selected: int | None = None) -> tuple[str, InlineKeyboardMarkup]:
+    """Quick setup Q3: final call time (9 PM / 10 PM / 11 PM IST) plus Back."""
+    buttons = [
+        InlineKeyboardButton(
+            f"✅ {label}" if selected == mins else label,
+            callback_data=f"ob:q3:{mins}",
+        )
+        for mins, label in Q3_OPTIONS
+    ]
+    return (
+        "When is your final call? (IST)",
+        InlineKeyboardMarkup(
+            [
+                buttons,
+                [InlineKeyboardButton("⬅ Back", callback_data="ob:q3:back")],
+            ]
+        ),
+    )
+
+
+def build_onboarding_all_set_screen(user: User) -> tuple[str, InlineKeyboardMarkup]:
+    """Build the 3-line 'You're all set' screen with no buddy option."""
+    target = 1 if user.daily_target is None else int(user.daily_target)
+    start_min = 1080 if user.reminder_start_minute is None else int(user.reminder_start_minute)
+    final_min = 1320 if user.final_call_minute is None else int(user.final_call_minute)
+    min_rating = 800 if user.min_rating is None else int(user.min_rating)
+    text = onboarding_all_set_message(
+        user.cf_handle or "coder",
+        target,
+        start_min,
+        final_min,
+        min_rating,
+    )
+    keyboard = InlineKeyboardMarkup(
+        [
+            [InlineKeyboardButton("Get a problem now", callback_data="m:rec")],
+            [
+                InlineKeyboardButton("Change setup", callback_data="ob:change"),
+                InlineKeyboardButton("Open menu", callback_data="m:home"),
+            ],
+        ]
+    )
+    return text, keyboard
 
 
 def build_error_screen(back_callback: str = "m:home") -> tuple[str, InlineKeyboardMarkup]:

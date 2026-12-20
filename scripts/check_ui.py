@@ -362,7 +362,8 @@ async def _run_async_checks(all_cbs: list[str]) -> None:
         u_unreg, q_unreg = _make_callback_update(USER_UNREG, USER_UNREG, "rem:tgl")
         await callbacks.handle_callback(u_unreg, ctx())
         assert q_unreg.answer.await_count == 1
-        assert "/register" in q_unreg.edit_message_text.await_args.kwargs["text"]
+        assert "not set up" in q_unreg.edit_message_text.await_args.kwargs["text"].lower()
+        assert "ob:go" in _all_callback_datas(q_unreg.edit_message_text.await_args.kwargs["reply_markup"])
 
         # User A tapping inside User B's chat must NOT modify User B!
         with SessionLocal() as db:
@@ -450,13 +451,13 @@ async def _run_async_checks(all_cbs: list[str]) -> None:
         # 9) Commands: /menu, /help, /settings (home & text arg), /recommend, /start registered & unregistered
         for cmd_fn, cid, cmd_args, expected in (
             (bot.menu_command, USER_A, [], "Streak"),
-            (bot.menu_command, USER_UNREG, [], "/register"),
+            (bot.menu_command, USER_UNREG, [], "not set up"),
             (bot.help_command, USER_UNREG, [], "/menu"),
             (bot.settings_command, USER_A, [], "Settings for"),
             (bot.settings_command, USER_A, ["target", "4"], "Daily target set to 4"),
             (bot.recommend_command, USER_A, [], "RouteProb"),
             (bot.start_command, USER_A, [], "Welcome back"),
-            (bot.start_command, USER_UNREG, [], "Quick 3-step setup"),
+            (bot.start_command, USER_UNREG, [], "Setup takes under a minute"),
         ):
             cu, cm = _make_cmd_update(cid)
             await cmd_fn(cu, SimpleNamespace(bot=fake_bot, args=cmd_args))

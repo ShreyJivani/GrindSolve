@@ -6,6 +6,7 @@ import hashlib
 import html
 
 from app.timeutils import IST
+from app.user_settings import format_minute_short
 
 MAX_MESSAGE_LENGTH = 4000
 MILESTONES: list[int] = [7, 14, 30, 50, 100, 200, 365]
@@ -246,19 +247,49 @@ def completion_milestone_for_user(streak: int, handle: str | None = None) -> str
 
 
 def welcome_message() -> str:
-    """Build the 3-step HTML onboarding guide for a brand new unregistered user."""
+    """Build the short 3-line welcome for a brand new unregistered user."""
     return _clamp_message(
-        "👋 <b>Welcome to GrindSolve!</b>\n"
-        "Stay consistent on Codeforces with daily IST goals, reminders, and stats.\n\n"
-        "<b>Quick 3-step setup:</b>\n"
-        "1. Send <code>/register your_handle</code> to link your Codeforces account.\n"
-        "2. Open /settings to choose your daily goal and reminder times.\n"
-        "3. Add a buddy so someone has your back if you miss a day.\n\n"
-        "<b>Bottom buttons:</b>\n"
-        "📋 Menu | 📊 Streak\n"
-        "💡 Recommend | 🏆 Leaderboard\n"
-        "📅 Contests | ⚙️ Settings\n"
-        "Use the buttons at the bottom, or the ☰ menu next to the message box."
+        "Welcome to GrindSolve! I help you build a daily Codeforces streak.\n"
+        "I check your Codeforces solves automatically and remind you before midnight IST.\n"
+        "Setup takes under a minute."
+    )
+
+
+def onboarding_ask_handle_message() -> str:
+    """Prompt the user to type their Codeforces username."""
+    return "What's your Codeforces username? Just type it."
+
+
+def onboarding_confirm_handle_message(handle: str, rating: int | None) -> str:
+    """Build the HTML handle confirmation prompt with escaped handle and rating."""
+    safe_handle = html.escape(handle)
+    rating_label = str(rating) if isinstance(rating, int) and not isinstance(rating, bool) else "unrated"
+    return _clamp_message(f"Found: <b>{safe_handle}</b> (rating {rating_label}). Is this you?")
+
+
+def onboarding_setup_choice_message() -> str:
+    """Build the two-button setup choice prompt."""
+    return "How would you like to set things up?"
+
+
+def onboarding_all_set_message(
+    handle: str,
+    daily_target: int,
+    reminder_start_minute: int,
+    final_call_minute: int,
+    min_rating: int,
+) -> str:
+    """Build the 3-line plain-English completion message (no buddy option)."""
+    safe_handle = html.escape(handle or "coder")
+    prob_word = "problem" if daily_target == 1 else "problems"
+    start_str = format_minute_short(reminder_start_minute)
+    final_str = format_minute_short(final_call_minute)
+    rating_str = "any rating" if min_rating == 0 else f"problems rated {min_rating}+"
+    return _clamp_message(
+        f"You're all set, {safe_handle}!\n"
+        f"{daily_target} {prob_word} a day, I'll start nudging you at {start_str} IST, "
+        f"final call at {final_str} IST, counting {rating_str}.\n"
+        "You can change everything anytime in /settings."
     )
 
 
@@ -329,24 +360,21 @@ def no_recommend_message(
 
 
 def help_message() -> str:
-    """Build the HTML command reference listing all commands and persistent buttons."""
+    """Build a short plain-English HTML list of what GrindSolve can do."""
     return _clamp_message(
-        "📖 <b>GrindSolve Commands</b>\n\n"
-        "/menu — open the interactive menu\n"
-        "/register &lt;handle&gt; — link or change your Codeforces handle\n"
-        "/streak — today's progress bar, 7-day strip, and streak\n"
-        "/recommend [tag] [min-max] — get an unsolved problem recommendation\n"
-        "/contests [all] — upcoming contests\n"
-        "/leaderboard — view the streak ranking\n"
-        "/settings — reminders, goals, contests, rules, buddy\n"
+        "📖 <b>What GrindSolve can do</b>\n\n"
+        "/start — set up your account or open the main menu\n"
+        "/streak — check today's progress, 7-day strip, and current streak\n"
+        "/recommend — get an unsolved Codeforces problem matched to you\n"
+        "/leaderboard — see how your streak ranks against others\n"
+        "/contests — see upcoming Codeforces contests (or /contests all)\n"
+        "/settings — change daily goal, reminders, contests, and rules\n"
         "/syncstreak — recalculate your streak from solved history\n"
-        "/keyboard [on|off] — show or hide the bottom buttons\n"
-        "/start — welcome and quick setup\n"
-        "/help — show this help guide\n\n"
-        "<b>Bottom buttons:</b>\n"
-        "📋 Menu | 📊 Streak\n"
-        "💡 Recommend | 🏆 Leaderboard\n"
-        "📅 Contests | ⚙️ Settings\n"
+        "/register &lt;handle&gt; — link or switch your Codeforces handle\n"
+        "/cancel — cancel setup in progress\n"
+        "/menu — open the interactive menu\n"
+        "/help — show this help list\n\n"
+        "All times are in IST. "
         "Use the buttons at the bottom, or the ☰ menu next to the message box."
     )
 

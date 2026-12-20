@@ -26,7 +26,12 @@ from app.callbacks import (
     _recommend_screen_for_user,
     handle_callback,
 )
-from app.codeforces import classify_contest, fetch_upcoming_contests, verify_handle
+from app.codeforces import (
+    classify_contest,
+    fetch_upcoming_contests,
+    fetch_user_info,
+    verify_handle,
+)
 from app.completion import complete_day_and_notify
 from app.config import PUBLIC_URL, settings
 from app.contests import format_duration
@@ -38,6 +43,20 @@ from app.messages import (
     streak_message,
 )
 from app.models import DailyLog, ProblemCache, SolvedProblem, User
+from app.onboarding import (
+    MAX_HANDLE_TRIES,
+    MODE_CREATE,
+    MODE_SWITCH,
+    MODE_UPDATE,
+    OB_ANSWERS_KEY,
+    OB_CANDIDATE_KEY,
+    OB_MODE_KEY,
+    OB_STATE_KEY,
+    OB_TRIES_KEY,
+    STATE_AWAIT_HANDLE,
+    STATE_CONFIRM_HANDLE,
+    clear_onboarding_state,
+)
 from app.poller import poll_user, seed_history
 from app.streak_backfill import backfill_streak
 from app.timeutils import now_ist as current_now_ist, today_ist
@@ -45,11 +64,14 @@ from app.ui import (
     BOTTOM_KEYBOARD,
     PERSISTENT_BUTTON_LABELS,
     build_buddy_request_screen,
+    build_onboarding_ask_handle_screen,
+    build_onboarding_confirm_screen,
     build_settings_home,
     build_unregistered_screen,
     build_welcome_new_screen,
 )
 from app.user_settings import (
+    auto_min_rating_for_cf_rating,
     describe_interval,
     describe_recommend_range,
     format_contest_divs,
@@ -147,6 +169,63 @@ def _handle_recommend_ui_sync(
 
 def _help_text() -> str:
     return help_message()
+
+
+def _verify_onboarding_handle_sync(chat_id: int, handle: str) -> dict[str, object]:
+    """Verify a handle via Codeforces user.info and check ownership without leaking others."""
+    cleaned = handle.strip()
+    if not cleaned:
+        return {"outcome": "not_found", "handle": "", "rating": None, "min_rating": 800, "is_existing_user": False}
+
+    with SessionLocal() as db:
+        existing_user = db.get(User, chat_id)
+        is_existing = existing_user is not None and bool(existing_user.cf_handle)
+        if is_existing and existing_user.cf_handle and existing_user.cf_handle.lower() == cleaned.lower():
+            return {
+                "outcome": "already_mine",
+                "handle": existing_user.cf_handle,
+                "rating": None,
+                "min_rating": int(existing_user.min_rating),
+                "is_existing_user": True,
+            }
+
+    info = fetch_user_info(cleaned)
+    status = info["status"]
+    if status == "not_found":
+        return {"outcome": "not_found", "handle": cleaned, "rating": None, "min_rating": 800, "is_existing_user": is_existing}
+    if status != "valid":
+        return {"outcome": "error", "handle": cleaned, "rating": None, "min_rating": 800, "is_existing_user": is_existing}
+
+    canonical = str(info["handle"])
+    rating = info["rating"]
+
+    with SessionLocal() as db:
+        existing_user = db.get(User, chat_id)
+        is_existing = existing_user is not None and bool(existing_user.cf_handle)
+        if is_existing and existing_user.cf_handle and existing_user.cf_handle.lower() == canonical.lower():
+            return {
+                "outcome": "already_mine",
+                "handle": existing_user.cf_handle,
+                "rating": rating,
+                "min_rating": int(existing_user.min_rating),
+                "is_existing_user": True,
+            }
+        other_owner = db.scalar(
+            select(User.telegram_chat_id).where(
+                func.lower(User.cf_handle) == canonical.lower(),
+                User.telegram_chat_id != chat_id,
+            )
+        )
+        if other_owner is not None:
+            return {"outcome": "taken", "handle": canonical, "rating": rating, "min_rating": 800, "is_existing_user": is_existing}
+
+    return {
+        "outcome": "valid",
+        "handle": canonical,
+        "rating": rating,
+        "min_rating": auto_min_rating_for_cf_rating(rating),
+        "is_existing_user": is_existing,
+    }
 
 
 def _handle_register_ui_sync(chat_id: int, handle: str) -> tuple[str, bool]:
@@ -654,6 +733,8 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         return
     try:
         args = list(context.args or [])
+        user_data = getattr(context, "user_data", None)
+        clear_onboarding_state(user_data)
         text, markup, is_html, send_bottom_kb = await asyncio.to_thread(
             _handle_start_ui_sync, update.effective_chat.id, args
         )
@@ -670,7 +751,30 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
             )
     except Exception:
         logger.exception("Unhandled error in /start for chat_id=%s", update.effective_chat.id)
-        await update.effective_message.reply_text("⚠️ Something went wrong, try again.")
+        await update.effective_message.reply_text("Something went wrong, please try again.")
+
+
+async def cancel_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if update.effective_chat is None or update.effective_message is None:
+        return
+    try:
+        user_data = getattr(context, "user_data", None)
+        was_active = isinstance(user_data, dict) and OB_STATE_KEY in user_data
+        mode = user_data.get(OB_MODE_KEY) if isinstance(user_data, dict) else None
+        clear_onboarding_state(user_data)
+        if not was_active:
+            await update.effective_message.reply_text("Nothing to cancel right now.")
+        elif mode == MODE_UPDATE:
+            await update.effective_message.reply_text(
+                "Setup canceled. Your current settings are unchanged."
+            )
+        else:
+            await update.effective_message.reply_text(
+                "Setup canceled. Send /start anytime to begin again."
+            )
+    except Exception:
+        logger.exception("Unhandled error in /cancel for chat_id=%s", update.effective_chat.id)
+        await update.effective_message.reply_text("Something went wrong, please try again.")
 
 
 async def menu_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -690,7 +794,7 @@ async def menu_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         )
     except Exception:
         logger.exception("Unhandled error in /menu for chat_id=%s", update.effective_chat.id)
-        await update.effective_message.reply_text("⚠️ Something went wrong, try again.")
+        await update.effective_message.reply_text("Something went wrong, please try again.")
 
 
 async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -729,33 +833,84 @@ async def keyboard_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -
 async def register_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if update.effective_chat is None or update.effective_message is None:
         return
+    chat_id = update.effective_chat.id
     try:
         args = context.args or []
         if len(args) != 1 or not args[0].strip():
+            is_reg = await asyncio.to_thread(_check_registered_sync, chat_id)
+            if not is_reg:
+                text, markup = build_unregistered_screen()
+                await update.effective_message.reply_text(
+                    text, reply_markup=markup, parse_mode=ParseMode.HTML
+                )
+            else:
+                await update.effective_message.reply_text(
+                    "ℹ️ Usage: <code>/register your_codeforces_handle</code>",
+                    parse_mode=ParseMode.HTML,
+                )
+            return
+
+        handle = args[0].strip()
+        result = await asyncio.to_thread(_verify_onboarding_handle_sync, chat_id, handle)
+        outcome = result["outcome"]
+        if outcome == "already_mine":
+            safe_handle = html.escape(str(result["handle"]))
             await update.effective_message.reply_text(
-                "ℹ️ Usage: <code>/register your_codeforces_handle</code>",
+                f"✅ You're already registered with handle <b>{safe_handle}</b>.",
                 parse_mode=ParseMode.HTML,
             )
             return
-        handle = args[0].strip()
-        reply, is_new_user = await asyncio.to_thread(
-            _handle_register_ui_sync, update.effective_chat.id, handle
-        )
-        await update.effective_message.reply_text(reply, parse_mode=ParseMode.HTML)
-        if is_new_user:
+        if outcome == "taken":
             await update.effective_message.reply_text(
-                "Quick buttons are ready at the bottom ⬇️",
-                reply_markup=BOTTOM_KEYBOARD,
+                "That Codeforces handle is already registered by another account. Please try a different handle."
             )
+            return
+        if outcome == "not_found":
+            safe_handle = html.escape(handle)
+            await update.effective_message.reply_text(
+                f"Couldn't find '{safe_handle}' on Codeforces. Please check the spelling and try /register again.",
+                parse_mode=ParseMode.HTML,
+            )
+            return
+        if outcome == "error":
+            await update.effective_message.reply_text(
+                "Codeforces is slow right now, try again in a minute."
+            )
+            return
+
+        user_data = getattr(context, "user_data", None)
+        canonical = str(result["handle"])
+        rating = result["rating"]
+        if isinstance(user_data, dict):
+            user_data.pop(OB_ANSWERS_KEY, None)
+            user_data[OB_MODE_KEY] = MODE_SWITCH if result["is_existing_user"] else MODE_CREATE
+            user_data[OB_STATE_KEY] = STATE_CONFIRM_HANDLE
+            user_data[OB_TRIES_KEY] = 0
+            user_data[OB_CANDIDATE_KEY] = {
+                "handle": canonical,
+                "rating": rating,
+                "min_rating": int(result["min_rating"]),
+            }
+        text, markup = build_onboarding_confirm_screen(canonical, rating)
+        await update.effective_message.reply_text(
+            text, reply_markup=markup, parse_mode=ParseMode.HTML
+        )
     except Exception:
-        logger.exception("Unhandled error in /register for chat_id=%s", update.effective_chat.id)
-        await update.effective_message.reply_text("⚠️ Something went wrong, try again.")
+        logger.exception("Unhandled error in /register for chat_id=%s", chat_id)
+        await update.effective_message.reply_text("Something went wrong, please try again.")
 
 
 async def streak_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if update.effective_chat is None or update.effective_message is None:
         return
     try:
+        is_reg = await asyncio.to_thread(_check_registered_sync, update.effective_chat.id)
+        if not is_reg:
+            text, markup = build_unregistered_screen()
+            await update.effective_message.reply_text(
+                text, reply_markup=markup, parse_mode=ParseMode.HTML
+            )
+            return
         reply, milestone_text = await asyncio.to_thread(
             _handle_streak_with_milestone_sync, update.effective_chat.id
         )
@@ -766,7 +921,7 @@ async def streak_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             )
     except Exception:
         logger.exception("Unhandled error in /streak for chat_id=%s", update.effective_chat.id)
-        await update.effective_message.reply_text("⚠️ Something went wrong, try again.")
+        await update.effective_message.reply_text("Something went wrong, please try again.")
 
 
 async def settings_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -784,17 +939,31 @@ async def settings_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -
                 parse_mode=ParseMode.HTML,
             )
             return
+        is_reg = await asyncio.to_thread(_check_registered_sync, update.effective_chat.id)
+        if not is_reg:
+            text, markup = build_unregistered_screen()
+            await update.effective_message.reply_text(
+                text, reply_markup=markup, parse_mode=ParseMode.HTML
+            )
+            return
         reply = await asyncio.to_thread(_handle_settings_sync, update.effective_chat.id, args)
         await update.effective_message.reply_text(html.escape(reply), parse_mode=ParseMode.HTML)
     except Exception:
         logger.exception("Unhandled error in /settings for chat_id=%s", update.effective_chat.id)
-        await update.effective_message.reply_text("⚠️ Something went wrong, try again.")
+        await update.effective_message.reply_text("Something went wrong, please try again.")
 
 
 async def recommend_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if update.effective_chat is None or update.effective_message is None:
         return
     try:
+        is_reg = await asyncio.to_thread(_check_registered_sync, update.effective_chat.id)
+        if not is_reg:
+            text, markup = build_unregistered_screen()
+            await update.effective_message.reply_text(
+                text, reply_markup=markup, parse_mode=ParseMode.HTML
+            )
+            return
         tag, rating_range, parse_err = _parse_recommend_args(context.args)
         if parse_err is not None:
             await update.effective_message.reply_text(
@@ -816,18 +985,25 @@ async def recommend_command(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         )
     except Exception:
         logger.exception("Unhandled error in /recommend for chat_id=%s", update.effective_chat.id)
-        await update.effective_message.reply_text("⚠️ Something went wrong, try again.")
+        await update.effective_message.reply_text("Something went wrong, please try again.")
 
 
 async def contests_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if update.effective_chat is None or update.effective_message is None:
         return
-    args = [arg.strip().lower() for arg in (context.args or []) if arg.strip()]
-    if args and args != ["all"]:
-        await update.effective_message.reply_text("Usage: /contests or /contests all")
-        return
-    show_all = args == ["all"]
     try:
+        is_reg = await asyncio.to_thread(_check_registered_sync, update.effective_chat.id)
+        if not is_reg:
+            text, markup = build_unregistered_screen()
+            await update.effective_message.reply_text(
+                text, reply_markup=markup, parse_mode=ParseMode.HTML
+            )
+            return
+        args = [arg.strip().lower() for arg in (context.args or []) if arg.strip()]
+        if args and args != ["all"]:
+            await update.effective_message.reply_text("Usage: /contests or /contests all")
+            return
+        show_all = args == ["all"]
         reply = await asyncio.to_thread(_handle_contests_sync, update.effective_chat.id, show_all)
         await update.effective_message.reply_text(
             reply,
@@ -836,29 +1012,43 @@ async def contests_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         )
     except Exception:
         logger.exception("Unhandled error in /contests for chat_id=%s", update.effective_chat.id)
-        await update.effective_message.reply_text("⚠️ Something went wrong, try again.")
+        await update.effective_message.reply_text("Something went wrong, please try again.")
 
 
 async def leaderboard_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if update.effective_chat is None or update.effective_message is None:
         return
     try:
+        is_reg = await asyncio.to_thread(_check_registered_sync, update.effective_chat.id)
+        if not is_reg:
+            text, markup = build_unregistered_screen()
+            await update.effective_message.reply_text(
+                text, reply_markup=markup, parse_mode=ParseMode.HTML
+            )
+            return
         reply = await asyncio.to_thread(_handle_leaderboard_sync, update.effective_chat.id)
         await update.effective_message.reply_text(reply, parse_mode=ParseMode.HTML)
     except Exception:
         logger.exception("Unhandled error in /leaderboard for chat_id=%s", update.effective_chat.id)
-        await update.effective_message.reply_text("⚠️ Something went wrong, try again.")
+        await update.effective_message.reply_text("Something went wrong, please try again.")
 
 
 async def syncstreak_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if update.effective_chat is None or update.effective_message is None:
         return
     try:
+        is_reg = await asyncio.to_thread(_check_registered_sync, update.effective_chat.id)
+        if not is_reg:
+            text, markup = build_unregistered_screen()
+            await update.effective_message.reply_text(
+                text, reply_markup=markup, parse_mode=ParseMode.HTML
+            )
+            return
         reply = await asyncio.to_thread(_handle_syncstreak_sync, update.effective_chat.id)
         await update.effective_message.reply_text(reply, parse_mode=ParseMode.HTML)
     except Exception:
         logger.exception("Unhandled error in /syncstreak for chat_id=%s", update.effective_chat.id)
-        await update.effective_message.reply_text("⚠️ Something went wrong, try again.")
+        await update.effective_message.reply_text("Something went wrong, please try again.")
 
 
 def _check_registered_sync(chat_id: int) -> bool:
@@ -867,16 +1057,109 @@ def _check_registered_sync(chat_id: int) -> bool:
         return user is not None and bool(user.cf_handle)
 
 
+async def _handle_onboarding_handle_text(
+    update: Update, context: ContextTypes.DEFAULT_TYPE, raw_text: str
+) -> None:
+    """Verify a typed Codeforces handle during onboarding with max-3 retry handling."""
+    chat_id = update.effective_chat.id
+    user_data = context.user_data
+    handle = raw_text.strip()
+
+    if not handle or " " in handle or len(handle) > 64:
+        tries = int(user_data.get(OB_TRIES_KEY, 0)) + 1
+        user_data[OB_TRIES_KEY] = tries
+        if tries >= MAX_HANDLE_TRIES:
+            clear_onboarding_state(user_data)
+            await update.effective_message.reply_text(
+                "Still couldn't find a valid handle after 3 tries. Send /start when you're ready to try again."
+            )
+            return
+        left = MAX_HANDLE_TRIES - tries
+        word = "try" if left == 1 else "tries"
+        prompt, markup = build_onboarding_ask_handle_screen(
+            f"That doesn't look like a valid Codeforces username. Please type it again ({left} {word} left)."
+        )
+        await update.effective_message.reply_text(prompt, reply_markup=markup)
+        return
+
+    result = await asyncio.to_thread(_verify_onboarding_handle_sync, chat_id, handle)
+    outcome = result["outcome"]
+
+    if outcome == "error":
+        prompt, markup = build_onboarding_ask_handle_screen(
+            "Codeforces is slow right now, try again in a minute."
+        )
+        await update.effective_message.reply_text(prompt, reply_markup=markup)
+        return
+
+    if outcome == "taken":
+        prompt, markup = build_onboarding_ask_handle_screen(
+            "That Codeforces handle is already registered by another account. Please type a different handle."
+        )
+        await update.effective_message.reply_text(prompt, reply_markup=markup)
+        return
+
+    if outcome == "already_mine":
+        clear_onboarding_state(user_data)
+        safe_handle = html.escape(str(result["handle"]))
+        await update.effective_message.reply_text(
+            f"✅ You're already registered with handle <b>{safe_handle}</b>.",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    if outcome == "not_found":
+        tries = int(user_data.get(OB_TRIES_KEY, 0)) + 1
+        user_data[OB_TRIES_KEY] = tries
+        if tries >= MAX_HANDLE_TRIES:
+            clear_onboarding_state(user_data)
+            await update.effective_message.reply_text(
+                "Still couldn't find that handle after 3 tries. Send /start when you're ready to try again."
+            )
+            return
+        left = MAX_HANDLE_TRIES - tries
+        word = "try" if left == 1 else "tries"
+        safe_handle = html.escape(handle)
+        prompt, markup = build_onboarding_ask_handle_screen(
+            f"Couldn't find <b>{safe_handle}</b> on Codeforces. Please check the spelling and type it again ({left} {word} left)."
+        )
+        await update.effective_message.reply_text(
+            prompt, reply_markup=markup, parse_mode=ParseMode.HTML
+        )
+        return
+
+    canonical = str(result["handle"])
+    rating = result["rating"]
+    user_data.pop(OB_ANSWERS_KEY, None)
+    user_data[OB_STATE_KEY] = STATE_CONFIRM_HANDLE
+    user_data[OB_CANDIDATE_KEY] = {
+        "handle": canonical,
+        "rating": rating,
+        "min_rating": int(result["min_rating"]),
+    }
+    text, markup = build_onboarding_confirm_screen(canonical, rating)
+    await update.effective_message.reply_text(
+        text, reply_markup=markup, parse_mode=ParseMode.HTML
+    )
+
+
 async def keyboard_tap_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Route exact persistent bottom keyboard button taps to their corresponding screens."""
+    """Handle onboarding handle text input and exact persistent bottom button taps."""
     if update.effective_chat is None or update.effective_message is None:
         return
     text = update.effective_message.text or ""
-    if text not in PERSISTENT_BUTTON_LABELS:
-        return
-
     chat_id = update.effective_chat.id
+    user_data = getattr(context, "user_data", None)
+
     try:
+        if text not in PERSISTENT_BUTTON_LABELS:
+            if isinstance(user_data, dict) and user_data.get(OB_STATE_KEY) == STATE_AWAIT_HANDLE:
+                await _handle_onboarding_handle_text(update, context, text)
+            return
+
+        if isinstance(user_data, dict) and user_data.get(OB_STATE_KEY) == STATE_AWAIT_HANDLE:
+            clear_onboarding_state(user_data)
+
         is_registered = await asyncio.to_thread(_check_registered_sync, chat_id)
         if not is_registered:
             unreg_text, unreg_markup = build_unregistered_screen()
@@ -913,7 +1196,7 @@ async def keyboard_tap_handler(update: Update, context: ContextTypes.DEFAULT_TYP
             )
     except Exception:
         logger.exception("Unhandled error in keyboard_tap_handler for chat_id=%s", chat_id)
-        await update.effective_message.reply_text("⚠️ Something went wrong, try again.")
+        await update.effective_message.reply_text("Something went wrong, please try again.")
 
 
 def build_application(force_ipv4: bool = False) -> Application:
@@ -947,6 +1230,7 @@ def build_application(force_ipv4: bool = False) -> Application:
 
     application = builder.build()
     application.add_handler(CommandHandler("start", start_command))
+    application.add_handler(CommandHandler("cancel", cancel_command))
     application.add_handler(CommandHandler("menu", menu_command))
     application.add_handler(CommandHandler("help", help_command))
     application.add_handler(CommandHandler("keyboard", keyboard_command))

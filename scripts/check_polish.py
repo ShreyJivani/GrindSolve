@@ -141,11 +141,11 @@ def _check_pure_builders() -> None:
     )
     flat_kb_labels = [btn.text for row in ui.BOTTOM_KEYBOARD.keyboard for btn in row]
     assert flat_kb_labels == list(ui.PERSISTENT_BUTTON_LABELS), flat_kb_labels
-    assert "Use the buttons at the bottom, or the ☰ menu next to the message box." in messages.welcome_message()
+    assert len(messages.welcome_message().splitlines()) <= 3
+    assert "buddy" not in messages.welcome_message().lower()
     assert "Use the buttons at the bottom, or the ☰ menu next to the message box." in messages.help_message()
-    for lbl in ui.PERSISTENT_BUTTON_LABELS:
-        assert lbl in messages.welcome_message()
-        assert lbl in messages.help_message()
+    for lbl in ("/start", "/help", "/streak", "/recommend", "/leaderboard", "/settings", "/contests"):
+        assert lbl in messages.help_message(), lbl
 
 
 def _check_send_message_and_no_secret_leak(caplog_records: list[logging.LogRecord]) -> None:
@@ -386,20 +386,21 @@ async def _run_async_checks() -> None:
             assert "30-Day Streak Milestone" in tick_sent[1][1]
 
     # 4. /start new user vs registered user, /menu, /register new user, /help, /keyboard, persistent bottom buttons
-    # 4a. Unregistered /start shows welcome_message + "📝 How to register" ("start:reg") ONLY and NO bottom keyboard
+    # 4a. Unregistered /start shows short 3-line welcome + "Let's go" ("ob:go") ONLY and NO bottom keyboard
     u_new, m_new = _make_cmd_update(CHAT_UNREG)
     await bot.start_command(u_new, ctx())
     assert m_new.reply_text.await_count == 1
-    assert "Quick 3-step setup" in m_new.reply_text.await_args.args[0]
+    assert len(m_new.reply_text.await_args.args[0].splitlines()) <= 3
+    assert "buddy" not in m_new.reply_text.await_args.args[0].lower()
     start_kb = m_new.reply_text.await_args.kwargs["reply_markup"]
     assert [(b.text, b.callback_data, b.url) for row in start_kb.inline_keyboard for b in row] == [
-        ("📝 How to register", "start:reg", None)
+        ("Let's go", "ob:go", None)
     ]
 
-    # Tapping "📝 How to register" updates message with instructions
+    # Tapping legacy "start:reg" button aliases cleanly to asking for Codeforces username
     u_sreg, q_sreg = _make_cb_update(CHAT_UNREG, CHAT_UNREG, "start:reg")
     await callbacks.handle_callback(u_sreg, ctx())
-    assert "/register" in q_sreg.edit_message_text.await_args.kwargs["text"]
+    assert "Codeforces username" in q_sreg.edit_message_text.await_args.kwargs["text"]
 
     # 4b. Registered /start sends menu + separate BOTTOM_KEYBOARD message
     u_reg_s, m_reg_s = _make_cmd_update(CHAT_MAIN)
@@ -414,26 +415,47 @@ async def _run_async_checks() -> None:
         assert m_m.reply_text.await_count == 2
         assert m_m.reply_text.await_args_list[1].kwargs["reply_markup"] is ui.BOTTOM_KEYBOARD
 
-    # 4d. New user finishing /register receives BOTTOM_KEYBOARD; repeat /register does not
+    # 4d. /register shortcut verifies handle & shows confirmation -> Yes -> 2-button choice -> defaults creates user
+    reg_user_data: dict = {}
+    reg_ctx = lambda args=None: SimpleNamespace(bot=fake_bot, args=args or [], user_data=reg_user_data)
     with (
-        patch("app.bot.verify_handle", return_value="valid"),
-        patch("app.bot.seed_history", return_value=True),
-        patch("app.bot.backfill_streak", return_value={"current_streak": 0, "longest_streak": 0, "days_created": 0}),
+        patch("app.bot.fetch_user_info", return_value={"status": "valid", "handle": "brand_new_cf", "rating": 1350}),
+        patch("app.onboarding.seed_history", return_value=True),
+        patch("app.onboarding.backfill_streak", return_value={"current_streak": 0, "longest_streak": 0, "days_created": 0}),
     ):
         u_r1, m_r1 = _make_cmd_update(CHAT_NEW_REG)
-        await bot.register_command(u_r1, ctx(["brand_new_cf"]))
-        assert m_r1.reply_text.await_count == 2
-        assert m_r1.reply_text.await_args_list[1].kwargs["reply_markup"] is ui.BOTTOM_KEYBOARD
+        await bot.register_command(u_r1, reg_ctx(["brand_new_cf"]))
+        assert m_r1.reply_text.await_count == 1
+        assert "Found: <b>brand_new_cf</b> (rating 1350)" in m_r1.reply_text.await_args.args[0]
+
+        uy, qy = _make_cb_update(CHAT_NEW_REG, CHAT_NEW_REG, "ob:yes")
+        await callbacks.handle_callback(uy, reg_ctx())
+        assert "How would you like to set things up?" in qy.edit_message_text.await_args.kwargs["text"]
+
+        ud, qd = _make_cb_update(CHAT_NEW_REG, CHAT_NEW_REG, "ob:def")
+        await callbacks.handle_callback(ud, reg_ctx())
+        assert "You're all set" in qd.edit_message_text.await_args.kwargs["text"]
+        assert fake_bot.send_message.await_args_list[-1].kwargs["reply_markup"] is ui.BOTTOM_KEYBOARD
 
         u_r2, m_r2 = _make_cmd_update(CHAT_NEW_REG)
-        await bot.register_command(u_r2, ctx(["brand_new_cf"]))
+        await bot.register_command(u_r2, reg_ctx(["brand_new_cf"]))
         assert m_r2.reply_text.await_count == 1
         assert "already registered" in m_r2.reply_text.await_args.args[0].lower()
 
+    with (
+        patch("app.bot.fetch_user_info", return_value={"status": "valid", "handle": "renamed_cf", "rating": 1600}),
+        patch("app.onboarding.seed_history", return_value=True),
+        patch("app.onboarding.backfill_streak", return_value={"current_streak": 0, "longest_streak": 0, "days_created": 0}),
+    ):
         u_r3, m_r3 = _make_cmd_update(CHAT_NEW_REG)
-        await bot.register_command(u_r3, ctx(["renamed_cf"]))
+        await bot.register_command(u_r3, reg_ctx(["renamed_cf"]))
         assert m_r3.reply_text.await_count == 1
         assert "renamed_cf" in m_r3.reply_text.await_args.args[0]
+        await callbacks.handle_callback(_make_cb_update(CHAT_NEW_REG, CHAT_NEW_REG, "ob:yes")[0], reg_ctx())
+        await callbacks.handle_callback(_make_cb_update(CHAT_NEW_REG, CHAT_NEW_REG, "ob:def")[0], reg_ctx())
+        with SessionLocal() as db:
+            switched = db.get(User, CHAT_NEW_REG)
+            assert switched is not None and switched.cf_handle == "renamed_cf" and switched.min_rating == 1200
 
     # 4e. /help, /settings, /contests, /leaderboard do NOT resend BOTTOM_KEYBOARD
     for cmd_fn, cid, cmd_args in (
@@ -483,7 +505,9 @@ async def _run_async_checks() -> None:
 
     ut_unreg, mt_unreg = _make_cmd_update(CHAT_UNREG, text="📊 Streak")
     await bot.keyboard_tap_handler(ut_unreg, ctx())
-    assert "/register" in mt_unreg.reply_text.await_args.args[0]
+    assert "not set up" in mt_unreg.reply_text.await_args.args[0].lower()
+    unreg_btns = [b.text for row in mt_unreg.reply_text.await_args.kwargs["reply_markup"].inline_keyboard for b in row]
+    assert unreg_btns == ["Let's go"]
 
     ut_noise, mt_noise = _make_cmd_update(CHAT_MAIN, text="hello random chat")
     await bot.keyboard_tap_handler(ut_noise, ctx())
