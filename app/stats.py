@@ -72,7 +72,11 @@ def get_stats(db: Session, cf_handle: str) -> dict[str, Any] | None:
         .group_by(ist_date_expr)
         .order_by(ist_date_expr.asc())
     ).all()
-    activity = {row.ist_date.isoformat(): int(row.cnt) for row in activity_rows}
+    activity = {
+        row.ist_date.isoformat(): int(row.cnt or 0)
+        for row in activity_rows
+        if row.ist_date is not None
+    }
 
     completed_dates = db.scalars(
         select(DailyLog.log_date)
@@ -83,7 +87,7 @@ def get_stats(db: Session, cf_handle: str) -> dict[str, Any] | None:
         )
         .order_by(DailyLog.log_date.asc())
     )
-    completed_days = [d.isoformat() for d in completed_dates]
+    completed_days = [d.isoformat() for d in completed_dates if d is not None]
 
     # Top 15 tags aggregated via PostgreSQL unnest(string_to_array(...)).
     unnested_tag = func.btrim(
@@ -128,23 +132,43 @@ def get_stats(db: Session, cf_handle: str) -> dict[str, Any] | None:
     ).all()
     recent = [
         {
-            "name": row.problem_name,
+            "name": row.problem_name or "",
             "rating": row.rating,
-            "date": row.solved_at.astimezone(IST).date().isoformat(),
-            "url": _problem_url(row.problem_key),
+            "date": (
+                (
+                    row.solved_at.replace(tzinfo=IST)
+                    if row.solved_at.tzinfo is None
+                    else row.solved_at.astimezone(IST)
+                )
+                .date()
+                .isoformat()
+                if row.solved_at is not None
+                else None
+            ),
+            "url": _problem_url(row.problem_key) if row.problem_key else None,
         }
         for row in recent_rows
     ]
 
+    cur_streak = 0 if user.current_streak is None else max(0, int(user.current_streak))
+    best_streak = max(cur_streak, 0 if user.longest_streak is None else int(user.longest_streak))
+    daily_target = 1 if (user.daily_target is None or int(user.daily_target) <= 0) else int(user.daily_target)
+    today_status = (today_log.status or "PENDING") if today_log is not None else "PENDING"
+    today_solved = (
+        0
+        if (today_log is None or today_log.problems_solved_count is None)
+        else max(0, int(today_log.problems_solved_count))
+    )
+
     return {
         "handle": user.cf_handle,
-        "current_streak": user.current_streak,
-        "longest_streak": user.longest_streak,
-        "daily_target": user.daily_target,
+        "current_streak": cur_streak,
+        "longest_streak": best_streak,
+        "daily_target": daily_target,
         "today": {
-            "status": today_log.status if today_log is not None else "PENDING",
-            "solved": today_log.problems_solved_count if today_log is not None else 0,
-            "target": user.daily_target,
+            "status": today_status,
+            "solved": today_solved,
+            "target": daily_target,
         },
         "total_solved": int(total_solved),
         "activity": activity,

@@ -79,14 +79,12 @@ async def lifespan(fastapi_app: FastAPI) -> AsyncIterator[None]:
     if settings.telegram_bot_token and getattr(tg_app, "bot", None) is not None:
         commands = [
             BotCommand("menu", "Open the main menu"),
-            BotCommand("streak", "Today's progress and streak"),
+            BotCommand("streak", "My streak and progress"),
             BotCommand("recommend", "Get a problem to solve"),
+            BotCommand("leaderboard", "Top 10 streaks"),
             BotCommand("contests", "Upcoming contests"),
-            BotCommand("leaderboard", "Streak ranking"),
-            BotCommand("settings", "Reminders, goals, contests, buddy"),
-            BotCommand("syncstreak", "Recalculate my streak from history"),
+            BotCommand("settings", "Reminders, goal, and rules"),
             BotCommand("help", "How the bot works"),
-            BotCommand("start", "Welcome and quick setup"),
         ]
         try:
             await tg_app.bot.set_my_commands(commands)

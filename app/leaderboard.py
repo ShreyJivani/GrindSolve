@@ -35,8 +35,8 @@ def get_leaderboard(db: Session, chat_id: int) -> dict[str, Any]:
         select(
             User.telegram_chat_id,
             User.cf_handle,
-            User.current_streak,
-            User.longest_streak,
+            func.coalesce(User.current_streak, 0).label("current_streak"),
+            func.coalesce(User.longest_streak, 0).label("longest_streak"),
             func.coalesce(solved_counts_sq.c.solved_total, 0).label("solved_total"),
             today_logs_sq.c.today_status,
         )
@@ -44,8 +44,8 @@ def get_leaderboard(db: Session, chat_id: int) -> dict[str, Any]:
         .outerjoin(today_logs_sq, today_logs_sq.c.chat_id == User.telegram_chat_id)
         .where(User.is_active.is_(True), User.cf_handle.is_not(None))
         .order_by(
-            User.current_streak.desc(),
-            User.longest_streak.desc(),
+            func.coalesce(User.current_streak, 0).desc(),
+            func.coalesce(User.longest_streak, 0).desc(),
             func.coalesce(solved_counts_sq.c.solved_total, 0).desc(),
             User.cf_handle.asc(),
         )
@@ -57,12 +57,14 @@ def get_leaderboard(db: Session, chat_id: int) -> dict[str, Any]:
     me: dict[str, Any] | None = None
 
     for rank, row in enumerate(rows, start=1):
+        cur = 0 if row.current_streak is None else max(0, int(row.current_streak))
+        best = max(cur, 0 if row.longest_streak is None else int(row.longest_streak))
         entry = {
             "rank": rank,
-            "cf_handle": row.cf_handle,
-            "current_streak": row.current_streak,
-            "longest_streak": row.longest_streak,
-            "done_today": row.today_status == "COMPLETED",
+            "cf_handle": row.cf_handle or "coder",
+            "current_streak": cur,
+            "longest_streak": best,
+            "done_today": (row.today_status or "") == "COMPLETED",
         }
         if rank <= 10:
             top.append(entry)

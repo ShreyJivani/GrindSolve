@@ -12,22 +12,39 @@
   <script src="/static/admin/admin.js" defer></script>
 </head>
 <body>
-  <div class="container admin-container">
-    <header class="topbar admin-topbar">
+  <header class="admin-topbar-wrap">
+    <div class="admin-topbar-inner">
       <div class="brand-group">
         <span class="brand-badge" aria-hidden="true">G</span>
         <div>
           <h1 class="brand-title">GrindSolve Admin</h1>
-          <p class="brand-subtitle">Manage registered users and settings</p>
+          <p class="brand-subtitle">Users, streaks &amp; settings</p>
         </div>
       </div>
       <div class="topbar-actions">
-        <button id="open-add-btn" type="button" class="primary-btn">+ Add user</button>
-        <button id="logout-btn" type="button" class="secondary-btn">Logout</button>
+        <button id="open-add-btn" type="button" class="primary-btn btn-lg">+ Add user</button>
+        <button id="logout-btn" type="button" class="secondary-btn btn-lg">Logout</button>
       </div>
-    </header>
+    </div>
+  </header>
 
+  <main class="container admin-container">
     <div id="global-alert" class="alert hidden" role="status" aria-live="polite"></div>
+
+    <section class="stats-strip" aria-label="Summary">
+      <div class="card stat-tile">
+        <span class="stat-label">Shown users</span>
+        <strong id="stat-total" class="stat-value">0</strong>
+      </div>
+      <div class="card stat-tile">
+        <span class="stat-label">Active</span>
+        <strong id="stat-active" class="stat-value stat-accent">0</strong>
+      </div>
+      <div class="card stat-tile">
+        <span class="stat-label">Completed today</span>
+        <strong id="stat-done" class="stat-value stat-accent">0</strong>
+      </div>
+    </section>
 
     <section class="card admin-panel">
       <div class="toolbar">
@@ -37,13 +54,19 @@
             id="search-input"
             type="search"
             maxlength="64"
-            placeholder="Search by handle..."
+            placeholder="Search by Codeforces handle..."
             autocomplete="off"
           >
+          <button
+            id="clear-search-btn"
+            type="button"
+            class="search-clear hidden"
+            aria-label="Clear search"
+          >×</button>
         </div>
         <div class="toolbar-meta">
           <span id="user-count" class="muted-note">0 users</span>
-          <button id="refresh-btn" type="button" class="secondary-btn btn-sm">Refresh</button>
+          <button id="refresh-btn" type="button" class="secondary-btn">Refresh</button>
         </div>
       </div>
 
@@ -51,12 +74,36 @@
         <table class="users-table" aria-label="Registered users">
           <thead>
             <tr>
-              <th>Handle</th>
-              <th>Chat ID</th>
-              <th>Account</th>
-              <th>Today</th>
-              <th>Streak</th>
-              <th>Last Solve (IST)</th>
+              <th scope="col" aria-sort="none">
+                <button type="button" class="sort-btn" data-sort="cf_handle">
+                  Handle <span class="sort-ind" aria-hidden="true">↕</span>
+                </button>
+              </th>
+              <th scope="col" aria-sort="ascending">
+                <button type="button" class="sort-btn" data-sort="telegram_chat_id">
+                  Chat ID <span class="sort-ind" aria-hidden="true">▲</span>
+                </button>
+              </th>
+              <th scope="col" aria-sort="none">
+                <button type="button" class="sort-btn" data-sort="current_streak">
+                  Streak <span class="sort-ind" aria-hidden="true">↕</span>
+                </button>
+              </th>
+              <th scope="col" aria-sort="none">
+                <button type="button" class="sort-btn" data-sort="is_active">
+                  Status <span class="sort-ind" aria-hidden="true">↕</span>
+                </button>
+              </th>
+              <th scope="col" aria-sort="none">
+                <button type="button" class="sort-btn" data-sort="today_status">
+                  Today <span class="sort-ind" aria-hidden="true">↕</span>
+                </button>
+              </th>
+              <th scope="col" aria-sort="none">
+                <button type="button" class="sort-btn" data-sort="last_solved_at">
+                  Last activity <span class="sort-ind" aria-hidden="true">↕</span>
+                </button>
+              </th>
             </tr>
           </thead>
           <tbody id="users-tbody">
@@ -67,9 +114,12 @@
         </table>
       </div>
     </section>
-  </div>
+  </main>
 
-  <!-- Edit User Side Panel / Modal -->
+  <!-- Floating confirmation toast -->
+  <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+
+  <!-- Edit User Drawer / Sheet -->
   <div id="edit-backdrop" class="modal-backdrop hidden" role="presentation">
     <aside
       id="edit-panel"
@@ -81,73 +131,115 @@
       <div class="dialog-header">
         <div>
           <h2 id="edit-title" class="dialog-title">Edit user</h2>
-          <p id="edit-subtitle" class="muted-note"></p>
+          <p id="edit-subtitle" class="muted-note mono"></p>
         </div>
         <button id="edit-close-btn" type="button" class="icon-btn" aria-label="Close">×</button>
       </div>
 
+      <div id="edit-meta-card" class="meta-card"></div>
       <div id="edit-alert" class="alert hidden" role="alert"></div>
 
       <form id="edit-form" class="admin-form" novalidate>
-        <div class="field-grid">
-          <div class="field">
-            <label for="edit-min-rating">Min rating (0 or 800–3500)</label>
-            <input id="edit-min-rating" type="number" min="0" max="3500" step="1" required>
+        <fieldset class="form-card">
+          <legend class="form-card-title">Streak</legend>
+          <div class="field-grid">
+            <div class="field">
+              <label for="edit-current-streak">Current streak</label>
+              <input id="edit-current-streak" type="number" min="0" max="10000" step="1" required>
+              <span class="field-hint">Whole number, 0–10000. Setting 0 resets today's Completed status to Pending.</span>
+              <span id="err-current-streak" class="field-error-text hidden"></span>
+            </div>
+            <div class="field">
+              <label for="edit-longest-streak">Longest streak</label>
+              <input id="edit-longest-streak" type="number" min="0" max="10000" step="1" required>
+              <span class="field-hint">Auto-raised if lower than current streak.</span>
+              <span id="err-longest-streak" class="field-error-text hidden"></span>
+            </div>
+          </div>
+        </fieldset>
+
+        <fieldset class="form-card">
+          <legend class="form-card-title">Daily Goal &amp; Difficulty</legend>
+          <div class="field-grid">
+            <div class="field">
+              <label for="edit-daily-target">Daily target</label>
+              <input id="edit-daily-target" type="number" min="1" max="10" step="1" required>
+              <span class="field-hint">Problems required per day (1–10).</span>
+              <span id="err-daily-target" class="field-error-text hidden"></span>
+            </div>
+            <div class="field">
+              <label for="edit-min-rating">Minimum rating</label>
+              <input id="edit-min-rating" type="number" min="0" max="3500" step="1" required>
+              <span class="field-hint">0 for no minimum, or 800–3500.</span>
+              <span id="err-min-rating" class="field-error-text hidden"></span>
+            </div>
+          </div>
+        </fieldset>
+
+        <fieldset class="form-card">
+          <legend class="form-card-title">Reminders &amp; Timing (IST)</legend>
+          <div class="field-grid">
+            <div class="field">
+              <label for="edit-reminder-start">Reminder start</label>
+              <select id="edit-reminder-start" required></select>
+              <span class="field-hint">Between 5:00 AM and 10:00 PM IST.</span>
+              <span id="err-reminder-start" class="field-error-text hidden"></span>
+            </div>
+            <div class="field">
+              <label for="edit-reminder-interval">Repeat frequency</label>
+              <select id="edit-reminder-interval" required>
+                <option value="30">Every 30 min</option>
+                <option value="60">Every 1 hour</option>
+                <option value="90">Every 1 h 30 min</option>
+                <option value="120">Every 2 hours</option>
+                <option value="180">Every 3 hours</option>
+              </select>
+              <span class="field-hint">Gap between reminder pings.</span>
+            </div>
           </div>
           <div class="field">
-            <label for="edit-daily-target">Daily target (1–10)</label>
-            <input id="edit-daily-target" type="number" min="1" max="10" step="1" required>
-          </div>
-          <div class="field">
-            <label for="edit-reminder-start">Reminder start (IST)</label>
-            <select id="edit-reminder-start" required></select>
-          </div>
-          <div class="field">
-            <label for="edit-reminder-interval">Reminder frequency</label>
-            <select id="edit-reminder-interval" required>
-              <option value="30">Every 30 min</option>
-              <option value="60">Every 1 h</option>
-              <option value="90">Every 1 h 30 min</option>
-              <option value="120">Every 2 h</option>
-              <option value="180">Every 3 h</option>
-            </select>
-          </div>
-          <div class="field">
-            <label for="edit-final-call">Final-call time (IST)</label>
+            <label for="edit-final-call">Final-call time</label>
             <select id="edit-final-call" required></select>
+            <span class="field-hint">At least 30 minutes after reminder start (12:00 PM–11:30 PM IST).</span>
+            <span id="err-final-call" class="field-error-text hidden"></span>
           </div>
+        </fieldset>
+
+        <fieldset class="form-card">
+          <legend class="form-card-title">Account &amp; Rules</legend>
           <div class="field">
-            <label for="edit-current-streak">Current streak</label>
-            <input id="edit-current-streak" type="number" min="0" max="10000" step="1" required>
+            <label for="edit-buddy-id">Buddy chat ID</label>
+            <input id="edit-buddy-id" type="text" inputmode="numeric" placeholder="None">
+            <span class="field-hint">Numeric Telegram chat ID, or leave blank to clear.</span>
+            <span id="err-buddy-id" class="field-error-text hidden"></span>
           </div>
+          <div class="checkbox-group">
+            <label class="checkbox-row" for="edit-is-active">
+              <input id="edit-is-active" type="checkbox">
+              <span><strong>Active account</strong><small>Receives polls, reminders, and leaderboard spot.</small></span>
+            </label>
+            <label class="checkbox-row" for="edit-count-repeats">
+              <input id="edit-count-repeats" type="checkbox">
+              <span><strong>Count repeated problems</strong><small>Re-solving old problems counts toward daily target.</small></span>
+            </label>
+            <label class="checkbox-row" for="edit-count-attempts">
+              <input id="edit-count-attempts" type="checkbox">
+              <span><strong>Count wrong attempts</strong><small>Any qualifying attempt counts toward daily target.</small></span>
+            </label>
+          </div>
+        </fieldset>
+
+        <div class="drawer-footer">
+          <button id="save-user-btn" type="submit" class="primary-btn btn-lg full-btn">Save changes</button>
+          <button id="test-msg-btn" type="button" class="secondary-btn btn-lg full-btn">Send test message</button>
         </div>
 
-        <div class="field">
-          <label for="edit-buddy-id">Buddy chat ID (leave blank to clear)</label>
-          <input id="edit-buddy-id" type="text" inputmode="numeric" placeholder="None">
-        </div>
-
-        <div class="checkbox-group">
-          <label class="checkbox-row" for="edit-is-active">
-            <input id="edit-is-active" type="checkbox">
-            <span>Active</span>
-          </label>
-          <label class="checkbox-row" for="edit-count-repeats">
-            <input id="edit-count-repeats" type="checkbox">
-            <span>Count repeated problems</span>
-          </label>
-          <label class="checkbox-row" for="edit-count-attempts">
-            <input id="edit-count-attempts" type="checkbox">
-            <span>Count wrong attempts</span>
-          </label>
-        </div>
-
-        <div class="drawer-meta muted-note" id="edit-meta"></div>
-
-        <div class="dialog-actions">
-          <button id="save-user-btn" type="submit" class="primary-btn">Save</button>
-          <button id="test-msg-btn" type="button" class="secondary-btn">Send test message</button>
-          <button id="open-delete-btn" type="button" class="danger-btn">Delete</button>
+        <div class="danger-zone">
+          <div>
+            <strong class="danger-zone-title">Danger zone</strong>
+            <p class="field-hint">Permanently removes this user, daily logs, and solved problems.</p>
+          </div>
+          <button id="open-delete-btn" type="button" class="danger-btn">Delete user</button>
         </div>
       </form>
     </aside>
@@ -163,7 +255,10 @@
       aria-labelledby="add-title"
     >
       <div class="dialog-header">
-        <h2 id="add-title" class="dialog-title">Add user</h2>
+        <div>
+          <h2 id="add-title" class="dialog-title">Add user</h2>
+          <p class="muted-note">Create a user record manually.</p>
+        </div>
         <button id="add-close-btn" type="button" class="icon-btn" aria-label="Close">×</button>
       </div>
 
@@ -173,14 +268,16 @@
         <div class="field">
           <label for="add-chat-id">Telegram chat ID</label>
           <input id="add-chat-id" type="text" inputmode="numeric" placeholder="e.g. 123456789" required>
+          <span class="field-hint">Positive numeric Telegram chat ID.</span>
         </div>
         <div class="field">
           <label for="add-handle">Codeforces handle</label>
           <input id="add-handle" type="text" maxlength="24" placeholder="e.g. tourist" required>
+          <span class="field-hint">1–24 letters, digits, underscores, hyphens, or dots.</span>
         </div>
         <div class="dialog-actions">
-          <button id="create-user-btn" type="submit" class="primary-btn">Create user</button>
-          <button id="add-cancel-btn" type="button" class="secondary-btn">Cancel</button>
+          <button id="create-user-btn" type="submit" class="primary-btn btn-lg">Create user</button>
+          <button id="add-cancel-btn" type="button" class="secondary-btn btn-lg">Cancel</button>
         </div>
       </form>
     </section>
@@ -196,7 +293,7 @@
       aria-labelledby="delete-title"
     >
       <div class="dialog-header">
-        <h2 id="delete-title" class="dialog-title">Delete user</h2>
+        <h2 id="delete-title" class="dialog-title">Confirm deletion</h2>
         <button id="delete-close-btn" type="button" class="icon-btn" aria-label="Close">×</button>
       </div>
 
@@ -207,10 +304,11 @@
         <div class="field">
           <label for="delete-confirm-input">Type the user's handle to confirm</label>
           <input id="delete-confirm-input" type="text" autocomplete="off" required>
+          <span class="field-hint">This action cannot be undone.</span>
         </div>
         <div class="dialog-actions">
-          <button id="confirm-delete-btn" type="submit" class="danger-btn" disabled>Delete permanently</button>
-          <button id="delete-cancel-btn" type="button" class="secondary-btn">Cancel</button>
+          <button id="confirm-delete-btn" type="submit" class="danger-btn btn-lg" disabled>Delete permanently</button>
+          <button id="delete-cancel-btn" type="button" class="secondary-btn btn-lg">Cancel</button>
         </div>
       </form>
     </section>

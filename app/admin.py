@@ -62,6 +62,7 @@ _ALLOWED_PATCH_FIELDS = frozenset(
         "count_attempts",
         "is_active",
         "current_streak",
+        "longest_streak",
     }
 )
 
@@ -455,13 +456,22 @@ def _validate_and_apply_patch(
     if "current_streak" in payload:
         val = payload["current_streak"]
         if not _is_strict_int(val) or val < 0 or val > MAX_STREAK_VALUE:
-            return False, f"current_streak must be an integer between 0 and {MAX_STREAK_VALUE}."
+            return False, f"current_streak must be a whole number between 0 and {MAX_STREAK_VALUE}."
         updates["current_streak"] = int(val)
+
+    if "longest_streak" in payload:
+        val = payload["longest_streak"]
+        if not _is_strict_int(val) or val < 0 or val > MAX_STREAK_VALUE:
+            return False, f"longest_streak must be a whole number between 0 and {MAX_STREAK_VALUE}."
+        updates["longest_streak"] = int(val)
 
     for field, value in updates.items():
         setattr(user, field, value)
-    if "current_streak" in updates and updates["current_streak"] > int(user.longest_streak):
-        user.longest_streak = updates["current_streak"]
+
+    eff_current = 0 if user.current_streak is None else max(0, int(user.current_streak))
+    eff_longest = 0 if user.longest_streak is None else max(0, int(user.longest_streak))
+    user.current_streak = eff_current
+    user.longest_streak = max(eff_current, eff_longest)
     return True, ""
 
 
@@ -473,6 +483,25 @@ def _patch_user_sync(chat_id: int, payload: dict[str, Any]) -> tuple[int, dict[s
         ok, err = _validate_and_apply_patch(user, payload)
         if not ok:
             return 400, {"error": err}
+
+        # Keep today's daily_log consistent when admin edits streak fields.
+        if "current_streak" in payload:
+            today = today_ist()
+            today_log = db.scalar(
+                select(DailyLog).where(
+                    DailyLog.telegram_chat_id == chat_id,
+                    DailyLog.log_date == today,
+                )
+            )
+            if today_log is not None:
+                if not today_log.status:
+                    today_log.status = "PENDING"
+                if today_log.problems_solved_count is None or today_log.problems_solved_count < 0:
+                    today_log.problems_solved_count = 0
+                if user.current_streak == 0 and today_log.status == "COMPLETED":
+                    today_log.status = "PENDING"
+                    today_log.completion_notified = False
+
         db.commit()
         detail = _load_user_detail(db, chat_id)
         return 200, detail or {}

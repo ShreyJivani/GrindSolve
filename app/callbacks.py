@@ -58,7 +58,10 @@ from app.ui import (
     build_buddy_screen,
     build_contest_alerts_screen,
     build_daily_goal_screen,
+    build_dashboard_screen,
     build_error_screen,
+    build_help_screen,
+    build_leaderboard_markup,
     build_main_menu,
     build_onboarding_all_set_screen,
     build_onboarding_ask_handle_screen,
@@ -73,6 +76,7 @@ from app.ui import (
     build_reminder_markup,
     build_reminders_screen,
     build_settings_home,
+    build_streak_card_markup,
     build_streak_rules_screen,
     build_unregistered_screen,
 )
@@ -509,7 +513,11 @@ def _handle_buddy_response(
             notify=(inviter_chat_id, f"{clean_name} is now your accountability buddy ✅"),
         )
 
-    return CallbackOutcome(alert="Unknown action.", show_alert=True, handled=False)
+    return CallbackOutcome(
+        alert="That button has expired. Tap /menu or Home to continue.",
+        show_alert=False,
+        handled=False,
+    )
 
 
 def _process_callback_sync(
@@ -526,7 +534,11 @@ def _process_callback_sync(
         )
 
     if not data:
-        return CallbackOutcome(alert="Unknown action.", show_alert=True, handled=False)
+        return CallbackOutcome(
+        alert="That button has expired. Tap /menu or Home to continue.",
+        show_alert=False,
+        handled=False,
+    )
 
     if data == "bud:no" or data.startswith("bud:ok:"):
         with SessionLocal() as db:
@@ -543,8 +555,16 @@ def _process_callback_sync(
             text, markup = _load_main_menu_for_user(db, user)
             return CallbackOutcome(text=text, markup=markup)
 
+        if data == "m:help":
+            text, markup = build_help_screen()
+            return CallbackOutcome(text=text, markup=markup)
+
         if data == "s:home":
-            text, markup = build_settings_home(user)
+            text, markup = build_settings_home(user, public_url=PUBLIC_URL)
+            return CallbackOutcome(text=text, markup=markup)
+
+        if data == "s:dash":
+            text, markup = build_dashboard_screen(user, public_url=PUBLIC_URL)
             return CallbackOutcome(text=text, markup=markup)
 
         if data in ("rem:noop", "goal:noop", "rr:noop"):
@@ -637,23 +657,25 @@ def _process_callback_sync(
             ms: str | None = None
             if data == "m:streak":
                 rendered, ms = bot._handle_streak_with_milestone_sync(chat_id)
-            elif data == "m:lb":
+                return CallbackOutcome(
+                    text=rendered,
+                    markup=build_streak_card_markup(),
+                    notify=(chat_id, ms) if ms is not None else None,
+                )
+            if data == "m:lb":
                 rendered = bot._handle_leaderboard_sync(chat_id)
-            elif data == "m:contests":
-                rendered = bot._handle_contests_sync(chat_id, show_all=False)
-            else:
-                rendered = bot._handle_syncstreak_sync(chat_id)
+                return CallbackOutcome(text=rendered, markup=build_leaderboard_markup())
+            if data == "m:contests":
+                rendered, markup = bot._handle_contests_screen_sync(chat_id, show_all=False)
+                return CallbackOutcome(text=rendered, markup=markup)
+            rendered = bot._handle_syncstreak_sync(chat_id)
             text, markup = build_action_result(
                 rendered,
                 back_callback="m:home",
-                back_label="⬅ Menu",
+                back_label="⬅️ Back",
                 is_html=True,
             )
-            return CallbackOutcome(
-                text=text,
-                markup=markup,
-                notify=(chat_id, ms) if ms is not None else None,
-            )
+            return CallbackOutcome(text=text, markup=markup)
 
         # --- Recommend ---
         if data in ("m:rec", "rec:more"):
@@ -851,7 +873,11 @@ def _process_callback_sync(
                 return CallbackOutcome(text=text, markup=markup, alert=msg, show_alert=True)
             return CallbackOutcome(text=text, markup=markup)
 
-    return CallbackOutcome(alert="Unknown action.", show_alert=True, handled=False)
+    return CallbackOutcome(
+        alert="That button has expired. Tap /menu or Home to continue.",
+        show_alert=False,
+        handled=False,
+    )
 
 
 async def _get_bot_username(bot_client: Any) -> str:

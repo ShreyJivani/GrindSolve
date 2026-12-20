@@ -169,18 +169,19 @@ def _check_pure_screens_and_escaping() -> list[str]:
     )
 
     # Check HTML escaping on odd handle & problem/tag strings
-    odd_menu_text, odd_menu_kb = ui.build_main_menu(
+    odd_menu_text, _ = ui.build_main_menu(
         odd_user, solved_today=2, today_status="COMPLETED", public_url="https://grind.example.com"
     )
     assert "odd&lt;handle&gt;&amp;1" in odd_menu_text
+    _, odd_settings_kb = ui.build_settings_home(odd_user, public_url="https://grind.example.com")
     assert any(
         btn.url == "https://grind.example.com/?h=odd%3Chandle%3E%261"
-        for row in odd_menu_kb.inline_keyboard
+        for row in odd_settings_kb.inline_keyboard
         for btn in row
         if btn.url
     )
 
-    _, no_https_kb = ui.build_main_menu(default_user, public_url="")
+    _, no_https_kb = ui.build_settings_home(default_user, public_url="")
     assert not any(btn.url for row in no_https_kb.inline_keyboard for btn in row)
 
     prob_text, _ = ui.build_recommend_problem_screen(sample_prob, active_tag="x<y")
@@ -255,10 +256,10 @@ async def _run_async_checks(all_cbs: list[str]) -> None:
             ua.buddy_chat_id = None
             db.commit()
 
-        # Verify unknown callback explicitly alerts cleanly
+        # Verify unknown/stale callback answers politely without crashing
         u_unk, q_unk = _make_callback_update(USER_A, USER_A, "unknown:xyz")
         await callbacks.handle_callback(u_unk, ctx())
-        assert q_unk.answer.await_args.kwargs.get("show_alert") is True
+        assert "expired" in (q_unk.answer.await_args.kwargs.get("text") or "").lower()
 
         # Interactive mutations on USER_A
         # 1) Reminders: toggle off/on, +30m start (18:00 -> 18:30), 90m interval, final call toggle & +30m (22:00 -> 22:30)
@@ -452,8 +453,8 @@ async def _run_async_checks(all_cbs: list[str]) -> None:
         for cmd_fn, cid, cmd_args, expected in (
             (bot.menu_command, USER_A, [], "Streak"),
             (bot.menu_command, USER_UNREG, [], "not set up"),
-            (bot.help_command, USER_UNREG, [], "/menu"),
-            (bot.settings_command, USER_A, [], "Settings for"),
+            (bot.help_command, USER_UNREG, [], "How GrindSolve Works"),
+            (bot.settings_command, USER_A, [], "Settings"),
             (bot.settings_command, USER_A, ["target", "4"], "Daily target set to 4"),
             (bot.recommend_command, USER_A, [], "RouteProb"),
             (bot.start_command, USER_A, [], "Welcome back"),

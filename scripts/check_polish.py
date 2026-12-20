@@ -143,8 +143,7 @@ def _check_pure_builders() -> None:
     assert flat_kb_labels == list(ui.PERSISTENT_BUTTON_LABELS), flat_kb_labels
     assert len(messages.welcome_message().splitlines()) <= 3
     assert "buddy" not in messages.welcome_message().lower()
-    assert "Use the buttons at the bottom, or the ☰ menu next to the message box." in messages.help_message()
-    for lbl in ("/start", "/help", "/streak", "/recommend", "/leaderboard", "/settings", "/contests"):
+    for lbl in ("My streak", "Get a problem", "Leaderboard", "Contests", "Settings"):
         assert lbl in messages.help_message(), lbl
 
 
@@ -163,7 +162,7 @@ def _check_send_message_and_no_secret_leak(caplog_records: list[logging.LogRecor
 
     markup_dict = ui.build_reminder_reply_markup_dict()
     assert markup_dict["inline_keyboard"][0][0]["callback_data"] == "chk:now"
-    assert markup_dict["inline_keyboard"][0][1]["callback_data"] == "rec:more"
+    assert markup_dict["inline_keyboard"][1][0]["callback_data"] == "rec:more"
 
     with patch("app.telegram_send.requests.post", side_effect=fake_post):
         res = send_message(CHAT_MAIN, "<b>Hi</b>", reply_markup=markup_dict)
@@ -258,11 +257,18 @@ async def _run_async_checks() -> None:
         ms_html = m_s.reply_text.await_args_list[1].args[0]
         _assert_valid_html(streak_html)
         _assert_valid_html(ms_html)
-        assert "▰▰▰▰▰▰▰▰▰▰ 2/2" in streak_html
+        assert "2/2" in streak_html
         assert "20" in streak_html
         assert "5h left today" in streak_html
-        assert "✅" in streak_html and "❌" in streak_html and "⬜" in streak_html
+        assert "M T W T F S S" in streak_html
+        assert "✅" in streak_html and "⬜" in streak_html
         assert "14-Day Streak Milestone" in ms_html
+        # Mon-Sun strip also renders missed days within the same calendar week
+        missed_week_strip = ui.mon_to_sun_strip(
+            {date(2026, 12, 14): "MISSED", date(2026, 12, 15): "COMPLETED"},
+            date(2026, 12, 15),
+        )
+        assert missed_week_strip == "M T W T F S S\n❌✅⬜⬜⬜⬜⬜", missed_week_strip
 
         # Second /streak does NOT re-send milestone or bottom keyboard
         u_s2, m_s2 = _make_cmd_update(CHAT_MAIN)
@@ -299,7 +305,7 @@ async def _run_async_checks() -> None:
             await callbacks.handle_callback(uc1, ctx())
             assert qc1.answer.await_count == 1
             edited = qc1.edit_message_text.await_args.kwargs["text"]
-            assert "1/2" in edited
+            assert "1/2" in edited or "1 problem" in edited
             assert spy_send.call_count == 0
 
         # 2b. Immediate repeat within 30s -> "Please wait a few seconds" popup without calling poller
@@ -496,7 +502,7 @@ async def _run_async_checks() -> None:
             ("💡 Recommend", "TestProb"),
             ("🏆 Leaderboard", "Leaderboard"),
             ("📅 Contests", "Div 3 Round"),
-            ("⚙️ Settings", "Settings for"),
+            ("⚙️ Settings", "Settings"),
         ):
             ut, mt = _make_cmd_update(CHAT_MAIN, text=label)
             await bot.keyboard_tap_handler(ut, ctx())
@@ -549,12 +555,10 @@ async def _run_async_checks() -> None:
         "menu",
         "streak",
         "recommend",
-        "contests",
         "leaderboard",
+        "contests",
         "settings",
-        "syncstreak",
         "help",
-        "start",
     ]
     assert fake_startup_app.bot.set_chat_menu_button.await_count == 1
     assert isinstance(

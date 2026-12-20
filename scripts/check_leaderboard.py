@@ -123,19 +123,19 @@ def _main() -> int:
 
                 with patch("app.bot.SessionLocal", side_effect=use_test_db):
                     text_outside = bot._handle_leaderboard_sync(999999991)
-                    assert "🥇 1." in text_outside and "🥈 2." in text_outside and "🥉 3." in text_outside
+                    assert "🥇 " in text_outside and "🥈 " in text_outside and "🥉 " in text_outside
                     assert "\n4. " in text_outside
-                    assert "You: #11 of 11 - 5 day streak" in text_outside
+                    assert "👉 You:</b> #11 of 11" in text_outside and "5d" in text_outside
                     _assert_no_chat_ids(text_outside, ALL_TEST_IDS)
 
                     # Underscore handle appears cleanly in plain text when inside top 10
                     text_carol = bot._handle_leaderboard_sync(999999992)
                     assert "10. lb_carol_dev" in text_carol
-                    assert "You: #" not in text_carol
+                    assert "👉 You</b>" in text_carol
                     _assert_no_chat_ids(text_carol, ALL_TEST_IDS)
 
                     # Unregistered user reply
-                    assert "/register" in bot._handle_leaderboard_sync(999999979)
+                    assert "not set up" in bot._handle_leaderboard_sync(999999979).lower()
 
                 # 4. Single-user board message
                 db.execute(update(User).where(User.telegram_chat_id != 999999990).values(is_active=False))

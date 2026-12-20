@@ -2,17 +2,24 @@
   "use strict";
 
   const searchInput = document.getElementById("search-input");
+  const clearSearchBtn = document.getElementById("clear-search-btn");
   const refreshBtn = document.getElementById("refresh-btn");
   const userCount = document.getElementById("user-count");
+  const statTotal = document.getElementById("stat-total");
+  const statActive = document.getElementById("stat-active");
+  const statDone = document.getElementById("stat-done");
   const usersTbody = document.getElementById("users-tbody");
   const globalAlert = document.getElementById("global-alert");
+  const toastEl = document.getElementById("toast");
   const logoutBtn = document.getElementById("logout-btn");
   const openAddBtn = document.getElementById("open-add-btn");
+  const sortButtons = Array.from(document.querySelectorAll(".sort-btn"));
 
   const editBackdrop = document.getElementById("edit-backdrop");
   const editCloseBtn = document.getElementById("edit-close-btn");
   const editTitle = document.getElementById("edit-title");
   const editSubtitle = document.getElementById("edit-subtitle");
+  const editMetaCard = document.getElementById("edit-meta-card");
   const editAlert = document.getElementById("edit-alert");
   const editForm = document.getElementById("edit-form");
   const editMinRating = document.getElementById("edit-min-rating");
@@ -21,11 +28,11 @@
   const editReminderInterval = document.getElementById("edit-reminder-interval");
   const editFinalCall = document.getElementById("edit-final-call");
   const editCurrentStreak = document.getElementById("edit-current-streak");
+  const editLongestStreak = document.getElementById("edit-longest-streak");
   const editBuddyId = document.getElementById("edit-buddy-id");
   const editIsActive = document.getElementById("edit-is-active");
   const editCountRepeats = document.getElementById("edit-count-repeats");
   const editCountAttempts = document.getElementById("edit-count-attempts");
-  const editMeta = document.getElementById("edit-meta");
   const saveUserBtn = document.getElementById("save-user-btn");
   const testMsgBtn = document.getElementById("test-msg-btn");
   const openDeleteBtn = document.getElementById("open-delete-btn");
@@ -48,8 +55,22 @@
   const deleteConfirmInput = document.getElementById("delete-confirm-input");
   const confirmDeleteBtn = document.getElementById("confirm-delete-btn");
 
+  const fieldErrorEls = {
+    current_streak: [editCurrentStreak, document.getElementById("err-current-streak")],
+    longest_streak: [editLongestStreak, document.getElementById("err-longest-streak")],
+    daily_target: [editDailyTarget, document.getElementById("err-daily-target")],
+    min_rating: [editMinRating, document.getElementById("err-min-rating")],
+    reminder_start_time: [editReminderStart, document.getElementById("err-reminder-start")],
+    final_call_time: [editFinalCall, document.getElementById("err-final-call")],
+    buddy_chat_id: [editBuddyId, document.getElementById("err-buddy-id")],
+  };
+
+  let allUsers = [];
   let selectedUser = null;
   let searchTimer = null;
+  let toastTimer = null;
+  let sortKey = "telegram_chat_id";
+  let sortDir = "asc";
 
   function showBanner(el, message, kind) {
     el.textContent = message;
@@ -59,6 +80,56 @@
   function hideBanner(el) {
     el.textContent = "";
     el.className = "alert hidden";
+  }
+
+  function showToast(message) {
+    toastEl.textContent = message;
+    toastEl.classList.remove("hidden");
+    if (toastTimer !== null) {
+      window.clearTimeout(toastTimer);
+    }
+    toastTimer = window.setTimeout(() => {
+      toastEl.classList.add("hidden");
+      toastTimer = null;
+    }, 3200);
+  }
+
+  function clearFieldErrors() {
+    Object.keys(fieldErrorEls).forEach((key) => {
+      const pair = fieldErrorEls[key];
+      if (!pair) return;
+      const [inputEl, msgEl] = pair;
+      if (inputEl) inputEl.classList.remove("input-error");
+      if (msgEl) {
+        msgEl.textContent = "";
+        msgEl.classList.add("hidden");
+      }
+    });
+  }
+
+  function setFieldError(key, message) {
+    const pair = fieldErrorEls[key];
+    if (!pair) return;
+    const [inputEl, msgEl] = pair;
+    if (inputEl) inputEl.classList.add("input-error");
+    if (msgEl) {
+      msgEl.textContent = message;
+      msgEl.classList.remove("hidden");
+    }
+  }
+
+  function formatMinutes12h(totalMinutes) {
+    const hh24 = Math.floor(totalMinutes / 60);
+    const mm = totalMinutes % 60;
+    const period = hh24 < 12 ? "AM" : "PM";
+    const hh12 = hh24 % 12 === 0 ? 12 : hh24 % 12;
+    return String(hh12) + ":" + String(mm).padStart(2, "0") + " " + period + " IST";
+  }
+
+  function parseHhmmToMinutes(hhmm) {
+    const match = String(hhmm).match(/^(\d{2}):(\d{2})$/);
+    if (!match) return null;
+    return Number.parseInt(match[1], 10) * 60 + Number.parseInt(match[2], 10);
   }
 
   function populateTimeSelect(selectEl, startMinutes, endMinutes) {
@@ -71,7 +142,7 @@
       const value = hh + ":" + mm;
       const opt = document.createElement("option");
       opt.value = value;
-      opt.textContent = value;
+      opt.textContent = formatMinutes12h(m);
       selectEl.appendChild(opt);
     }
   }
@@ -85,7 +156,8 @@
     }
     const opt = document.createElement("option");
     opt.value = value;
-    opt.textContent = value;
+    const mins = parseHhmmToMinutes(value);
+    opt.textContent = mins !== null ? formatMinutes12h(mins) : value;
     selectEl.appendChild(opt);
     selectEl.value = value;
   }
@@ -97,9 +169,17 @@
     const cleaned = String(isoStr);
     const match = cleaned.match(/^(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2})/);
     if (match) {
-      return match[1] + " " + match[2];
+      return match[1] + " " + match[2] + " IST";
     }
     return cleaned;
+  }
+
+  function parseStrictInt(raw) {
+    const trimmed = String(raw).trim();
+    if (!/^-?\d+$/.test(trimmed)) {
+      return null;
+    }
+    return Number.parseInt(trimmed, 10);
   }
 
   async function apiFetch(url, options) {
@@ -153,20 +233,75 @@
     usersTbody.appendChild(tr);
   }
 
+  function updateSummary(users) {
+    const list = Array.isArray(users) ? users : [];
+    const activeCount = list.filter((u) => Boolean(u.is_active)).length;
+    const doneCount = list.filter((u) => u.today_status === "COMPLETED").length;
+    statTotal.textContent = String(list.length);
+    statActive.textContent = String(activeCount);
+    statDone.textContent = String(doneCount);
+    userCount.textContent = String(list.length) + (list.length === 1 ? " user" : " users");
+  }
+
+  function compareUsers(a, b) {
+    const mult = sortDir === "asc" ? 1 : -1;
+    let va = a[sortKey];
+    let vb = b[sortKey];
+
+    if (sortKey === "cf_handle" || sortKey === "today_status") {
+      va = String(va || "").toLowerCase();
+      vb = String(vb || "").toLowerCase();
+      if (va < vb) return -1 * mult;
+      if (va > vb) return 1 * mult;
+      return 0;
+    }
+
+    if (sortKey === "last_solved_at") {
+      const ta = va ? Date.parse(String(va)) : 0;
+      const tb = vb ? Date.parse(String(vb)) : 0;
+      return (ta - tb) * mult;
+    }
+
+    if (sortKey === "is_active") {
+      return ((va ? 1 : 0) - (vb ? 1 : 0)) * mult;
+    }
+
+    const na = Number(va || 0);
+    const nb = Number(vb || 0);
+    return (na - nb) * mult;
+  }
+
+  function updateSortHeaders() {
+    sortButtons.forEach((btn) => {
+      const key = btn.getAttribute("data-sort");
+      const th = btn.closest("th");
+      const ind = btn.querySelector(".sort-ind");
+      if (key === sortKey) {
+        btn.classList.add("is-active");
+        if (th) th.setAttribute("aria-sort", sortDir === "asc" ? "ascending" : "descending");
+        if (ind) ind.textContent = sortDir === "asc" ? "▲" : "▼";
+      } else {
+        btn.classList.remove("is-active");
+        if (th) th.setAttribute("aria-sort", "none");
+        if (ind) ind.textContent = "↕";
+      }
+    });
+  }
+
   function renderUsers(users) {
+    updateSummary(users);
     while (usersTbody.firstChild) {
       usersTbody.removeChild(usersTbody.firstChild);
     }
 
     const total = Array.isArray(users) ? users.length : 0;
-    userCount.textContent = String(total) + (total === 1 ? " user" : " users");
-
     if (total === 0) {
       renderEmptyRow("No users found.");
       return;
     }
 
-    users.forEach((u) => {
+    const sorted = users.slice().sort(compareUsers);
+    sorted.forEach((u) => {
       const tr = document.createElement("tr");
       tr.className = "user-row";
       tr.setAttribute("tabindex", "0");
@@ -174,36 +309,49 @@
 
       const tdHandle = document.createElement("td");
       tdHandle.className = "handle-cell";
+      tdHandle.setAttribute("data-label", "Handle");
       tdHandle.textContent = u.cf_handle || "(no handle)";
 
       const tdChat = document.createElement("td");
       tdChat.className = "mono";
+      tdChat.setAttribute("data-label", "Chat ID");
       tdChat.textContent = String(u.telegram_chat_id);
 
+      const tdStreak = document.createElement("td");
+      tdStreak.setAttribute("data-label", "Streak");
+      const curSpan = document.createElement("span");
+      curSpan.className = "streak-primary";
+      curSpan.textContent = String(u.current_streak) + "d";
+      const bestSpan = document.createElement("span");
+      bestSpan.className = "streak-best";
+      bestSpan.textContent = "(best " + String(u.longest_streak) + ")";
+      tdStreak.appendChild(curSpan);
+      tdStreak.appendChild(bestSpan);
+
       const tdActive = document.createElement("td");
+      tdActive.setAttribute("data-label", "Status");
       tdActive.appendChild(
         u.is_active ? makeBadge("Active", "badge-active") : makeBadge("Inactive", "badge-inactive")
       );
 
       const tdToday = document.createElement("td");
+      tdToday.setAttribute("data-label", "Today");
       if (u.today_status === "COMPLETED") {
         tdToday.appendChild(makeBadge("Completed today", "badge-completed"));
       } else {
         tdToday.appendChild(makeBadge("Pending", "badge-pending"));
       }
 
-      const tdStreak = document.createElement("td");
-      tdStreak.textContent = String(u.current_streak) + " (best " + String(u.longest_streak) + ")";
-
       const tdLast = document.createElement("td");
       tdLast.className = "mono";
+      tdLast.setAttribute("data-label", "Last activity");
       tdLast.textContent = formatTimestamp(u.last_solved_at);
 
       tr.appendChild(tdHandle);
       tr.appendChild(tdChat);
+      tr.appendChild(tdStreak);
       tr.appendChild(tdActive);
       tr.appendChild(tdToday);
-      tr.appendChild(tdStreak);
       tr.appendChild(tdLast);
 
       const openHandler = () => {
@@ -224,13 +372,15 @@
   async function loadUsers() {
     hideBanner(globalAlert);
     const query = searchInput.value.trim();
+    clearSearchBtn.classList.toggle("hidden", !query);
     const url = query
       ? "/api/admin/users?search=" + encodeURIComponent(query)
       : "/api/admin/users";
 
     try {
       const data = await apiFetch(url);
-      renderUsers(data && data.users ? data.users : []);
+      allUsers = data && Array.isArray(data.users) ? data.users : [];
+      renderUsers(allUsers);
     } catch (err) {
       if (err.message !== "Session expired.") {
         showBanner(globalAlert, err.message, "error");
@@ -249,6 +399,7 @@
     ensureSelectOption(editReminderInterval, String(detail.reminder_interval_minutes));
     ensureSelectOption(editFinalCall, detail.final_call_time);
     editCurrentStreak.value = String(detail.current_streak);
+    editLongestStreak.value = String(detail.longest_streak);
     editBuddyId.value = detail.buddy_chat_id === null ? "" : String(detail.buddy_chat_id);
     editIsActive.checked = Boolean(detail.is_active);
     editCountRepeats.checked = Boolean(detail.count_repeats);
@@ -263,18 +414,18 @@
       String(detail.daily_target) +
       ")";
     const solvedText = "Total solved: " + String(detail.total_solved);
-    const bestText = "Longest streak: " + String(detail.longest_streak);
     const lastText = "Last solve: " + formatTimestamp(detail.last_solved_at);
-    editMeta.textContent = [todayText, solvedText, bestText, lastText].join(" · ");
+    editMetaCard.textContent = [todayText, solvedText, lastText].join(" · ");
   }
 
   async function openEditModal(chatId) {
     hideBanner(editAlert);
+    clearFieldErrors();
     try {
       const detail = await apiFetch("/api/admin/users/" + encodeURIComponent(String(chatId)));
       fillEditForm(detail);
       editBackdrop.classList.remove("hidden");
-      editMinRating.focus();
+      editCurrentStreak.focus();
     } catch (err) {
       if (err.message !== "Session expired.") {
         showBanner(globalAlert, err.message, "error");
@@ -300,9 +451,7 @@
   }
 
   function openDeleteModal() {
-    if (!selectedUser) {
-      return;
-    }
+    if (!selectedUser) return;
     hideBanner(deleteAlert);
     const handle = selectedUser.cf_handle || "";
     deleteWarning.textContent =
@@ -321,24 +470,40 @@
     deleteBackdrop.classList.add("hidden");
   }
 
-  function parseStrictInt(raw) {
-    const trimmed = String(raw).trim();
-    if (!/^-?\d+$/.test(trimmed)) {
-      return null;
-    }
-    return Number.parseInt(trimmed, 10);
-  }
-
   populateTimeSelect(editReminderStart, 5 * 60, 22 * 60);
   populateTimeSelect(editFinalCall, 12 * 60, 23 * 60 + 30);
+  updateSortHeaders();
+
+  sortButtons.forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const key = btn.getAttribute("data-sort");
+      if (!key) return;
+      if (sortKey === key) {
+        sortDir = sortDir === "asc" ? "desc" : "asc";
+      } else {
+        sortKey = key;
+        sortDir = key === "current_streak" || key === "last_solved_at" ? "desc" : "asc";
+      }
+      updateSortHeaders();
+      renderUsers(allUsers);
+    });
+  });
 
   searchInput.addEventListener("input", () => {
+    clearSearchBtn.classList.toggle("hidden", !searchInput.value.trim());
     if (searchTimer !== null) {
       window.clearTimeout(searchTimer);
     }
     searchTimer = window.setTimeout(() => {
       loadUsers();
-    }, 250);
+    }, 220);
+  });
+
+  clearSearchBtn.addEventListener("click", () => {
+    searchInput.value = "";
+    clearSearchBtn.classList.add("hidden");
+    searchInput.focus();
+    loadUsers();
   });
 
   refreshBtn.addEventListener("click", () => {
@@ -385,23 +550,57 @@
     e.preventDefault();
     if (!selectedUser) return;
     hideBanner(editAlert);
+    clearFieldErrors();
 
     const minRating = parseStrictInt(editMinRating.value);
     const dailyTarget = parseStrictInt(editDailyTarget.value);
     const intervalMins = parseStrictInt(editReminderInterval.value);
     const currentStreak = parseStrictInt(editCurrentStreak.value);
+    const longestStreak = parseStrictInt(editLongestStreak.value);
     const rawBuddy = editBuddyId.value.trim();
     const buddyId = rawBuddy === "" ? null : parseStrictInt(rawBuddy);
 
-    if (minRating === null || dailyTarget === null || intervalMins === null || currentStreak === null) {
-      showBanner(editAlert, "Rating, target, interval, and streak must be whole numbers.", "error");
-      return;
+    let hasError = false;
+    if (currentStreak === null || currentStreak < 0 || currentStreak > 10000) {
+      setFieldError("current_streak", "Enter a whole number between 0 and 10000.");
+      hasError = true;
     }
-    if (rawBuddy !== "" && buddyId === null) {
-      showBanner(editAlert, "Buddy chat ID must be a whole number or left blank.", "error");
+    if (longestStreak === null || longestStreak < 0 || longestStreak > 10000) {
+      setFieldError("longest_streak", "Enter a whole number between 0 and 10000.");
+      hasError = true;
+    }
+    if (dailyTarget === null || dailyTarget < 1 || dailyTarget > 10) {
+      setFieldError("daily_target", "Enter a whole number between 1 and 10.");
+      hasError = true;
+    }
+    if (minRating === null || (minRating !== 0 && (minRating < 800 || minRating > 3500))) {
+      setFieldError("min_rating", "Use 0 (no minimum) or a rating from 800 to 3500.");
+      hasError = true;
+    }
+    if (intervalMins === null) {
+      hasError = true;
+    }
+    const startMins = parseHhmmToMinutes(editReminderStart.value);
+    const finalMins = parseHhmmToMinutes(editFinalCall.value);
+    if (startMins !== null && finalMins !== null && startMins > finalMins - 30) {
+      setFieldError("final_call_time", "Final call must be at least 30 minutes after reminder start.");
+      hasError = true;
+    }
+    if (rawBuddy !== "" && (buddyId === null || buddyId === 0)) {
+      setFieldError("buddy_chat_id", "Enter a valid non-zero chat ID or leave blank.");
+      hasError = true;
+    }
+    if (buddyId !== null && buddyId === selectedUser.telegram_chat_id) {
+      setFieldError("buddy_chat_id", "Buddy chat ID cannot match this user's own chat ID.");
+      hasError = true;
+    }
+
+    if (hasError) {
+      showBanner(editAlert, "Please fix the highlighted fields below.", "error");
       return;
     }
 
+    const willRaiseLongest = currentStreak > longestStreak;
     const body = {
       min_rating: minRating,
       daily_target: dailyTarget,
@@ -413,6 +612,7 @@
       count_repeats: editCountRepeats.checked,
       count_attempts: editCountAttempts.checked,
       current_streak: currentStreak,
+      longest_streak: longestStreak,
     };
 
     saveUserBtn.disabled = true;
@@ -427,7 +627,11 @@
         }
       );
       fillEditForm(updated);
-      showBanner(editAlert, "Changes saved.", "ok");
+      const savedMsg = willRaiseLongest
+        ? "Changes saved. Longest streak was raised to match current streak."
+        : "Changes saved.";
+      showBanner(editAlert, savedMsg, "ok");
+      showToast(savedMsg);
       loadUsers();
     } catch (err) {
       if (err.message !== "Session expired.") {
@@ -435,7 +639,7 @@
       }
     } finally {
       saveUserBtn.disabled = false;
-      saveUserBtn.textContent = "Save";
+      saveUserBtn.textContent = "Save changes";
     }
   });
 
@@ -453,6 +657,7 @@
       );
       if (res && res.ok) {
         showBanner(editAlert, res.message || "Test message sent.", "ok");
+        showToast("Test message sent.");
       } else {
         showBanner(
           editAlert,
@@ -500,6 +705,7 @@
       });
       closeAddModal();
       showBanner(globalAlert, "Added user " + cfHandle + ".", "ok");
+      showToast("Added user " + cfHandle + ".");
       loadUsers();
     } catch (err) {
       if (err.message !== "Session expired.") {
@@ -530,11 +736,9 @@
       );
       closeDeleteModal();
       closeEditModal();
-      showBanner(
-        globalAlert,
-        "Deleted " + String(res.cf_handle || res.telegram_chat_id) + ".",
-        "ok"
-      );
+      const deletedMsg = "Deleted " + String(res.cf_handle || res.telegram_chat_id) + ".";
+      showBanner(globalAlert, deletedMsg, "ok");
+      showToast(deletedMsg);
       loadUsers();
     } catch (err) {
       if (err.message !== "Session expired.") {

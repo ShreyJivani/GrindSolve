@@ -118,7 +118,7 @@ def _check_pure_helpers() -> None:
     assert len(a_txt.splitlines()) == 3
     assert "buddy" not in a_txt.lower()
     assert "a&lt;b&gt;_c" in a_txt
-    assert "2 problems a day" in a_txt and "4 PM IST" in a_txt and "11 PM IST" in a_txt and "1000+" in a_txt
+    assert "2 problems a day" in a_txt and "4:00 PM IST" in a_txt and "11:00 PM IST" in a_txt and "1000+" in a_txt
     assert _btn_texts(a_kb) == ["Get a problem now", "Change setup", "Open menu"]
 
     screens = [
@@ -176,8 +176,8 @@ async def _run_async_checks() -> None:
         await callbacks.handle_callback(ud, make_ctx(ud_def))
         assert "You're all set, DefUser!" in qd.edit_message_text.await_args.kwargs["text"]
         assert "1 problem a day" in qd.edit_message_text.await_args.kwargs["text"]
-        assert "6 PM IST" in qd.edit_message_text.await_args.kwargs["text"]
-        assert "10 PM IST" in qd.edit_message_text.await_args.kwargs["text"]
+        assert "6:00 PM IST" in qd.edit_message_text.await_args.kwargs["text"]
+        assert "10:00 PM IST" in qd.edit_message_text.await_args.kwargs["text"]
         assert "1000+" in qd.edit_message_text.await_args.kwargs["text"]
         assert "buddy" not in qd.edit_message_text.await_args.kwargs["text"].lower()
         assert mock_seed.call_count == 1 and mock_bf.call_count == 1
