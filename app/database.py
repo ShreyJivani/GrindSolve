@@ -131,9 +131,21 @@ def ensure_completion_notified_column() -> None:
         )
 
 
+def ensure_last_checked_at_column() -> None:
+    """Safely add users.last_checked_at for fair oldest-first Codeforces polling."""
+    with engine.begin() as conn:
+        conn.execute(
+            text(
+                "ALTER TABLE users "
+                "ADD COLUMN IF NOT EXISTS last_checked_at TIMESTAMPTZ"
+            )
+        )
+
+
 def init_db() -> None:
     """Register all ORM models and create missing database tables."""
     import app.models  # noqa: F401 - ensure models are registered on Base.metadata
 
     Base.metadata.create_all(bind=engine)
     ensure_completion_notified_column()
+    ensure_last_checked_at_column()

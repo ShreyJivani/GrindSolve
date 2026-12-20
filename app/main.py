@@ -23,6 +23,7 @@ from app.config import PUBLIC_URL, TICK_SECRET, WEBHOOK_SECRET, settings  # noqa
 from app.database import (
     SessionLocal,
     ensure_completion_notified_column,
+    ensure_last_checked_at_column,
     init_db,
     run_with_db_retry,
 )  # noqa: F401
@@ -64,9 +65,10 @@ async def lifespan(fastapi_app: FastAPI) -> AsyncIterator[None]:
     """Initialize Telegram Application, run safe idempotent migrations, and optional webhook."""
     try:
         await asyncio.to_thread(ensure_completion_notified_column)
+        await asyncio.to_thread(ensure_last_checked_at_column)
     except Exception as exc:
         logger.warning(
-            "Startup migration ensure_completion_notified_column failed (%s)",
+            "Startup migration failed (%s)",
             type(exc).__name__,
         )
 

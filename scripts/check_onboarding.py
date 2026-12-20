@@ -274,7 +274,7 @@ async def _run_async_checks() -> None:
     with patch("app.bot.fetch_user_info", return_value={"status": "error", "handle": "x", "rating": None}):
         ue, me = _make_cmd_update(CHAT_RETRY, text="slow_handle")
         await bot.keyboard_tap_handler(ue, make_ctx(ud_r))
-        assert "slow right now" in me.reply_text.await_args.args[0].lower()
+        assert "busy" in me.reply_text.await_args.args[0].lower()
         assert ud_r.get(ob.OB_TRIES_KEY) == 0
 
     with patch("app.bot.fetch_user_info", return_value={"status": "valid", "handle": "DefUser", "rating": 1300}):

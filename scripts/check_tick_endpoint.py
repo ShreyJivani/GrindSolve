@@ -28,7 +28,7 @@ from app.database import (
 )
 import app.main as main_mod
 from app.models import DailyLog, User
-from app.tick import POLL_DELAY_SECONDS, _fetch_active_users_with_today_log, run_tick
+from app.tick import _fetch_active_users_with_today_log, run_tick
 from app.timeutils import IST
 from scripts._test_lock import test_lock
 from scripts.cleanup_test_data import cleanup_throwaway_data
@@ -295,8 +295,7 @@ def _check_error_isolation_logging_and_overnight_rollover() -> None:
                 assert summary["users_polled"] == 1
                 assert summary["reminders_due"] == 1
                 assert summary["errors"] >= 1
-                assert POLL_DELAY_SECONDS == 2.1
-                assert sleep_calls == [2.1], sleep_calls
+                assert sleep_calls == [], sleep_calls
 
                 formatter = logging.Formatter()
                 formatted = [formatter.format(r) for r in handler.records]
@@ -328,8 +327,8 @@ def _check_error_isolation_logging_and_overnight_rollover() -> None:
                 )
                 assert s_cf_fail["newly_missed"] == 0
                 assert s_cf_fail["skipped_cf_errors"] >= 2
-                # Delayed between U3 and U4 during rollover AND today
-                assert sleep_calls == [2.1, 2.1], sleep_calls
+                # Redundant per-loop sleeps were removed; app/codeforces.py throttles centrally.
+                assert sleep_calls == [], sleep_calls
 
                 for uid in (U3, U4):
                     u = db.get(User, uid)
@@ -382,7 +381,7 @@ def _check_error_isolation_logging_and_overnight_rollover() -> None:
 
             # 3. Single JOIN query excludes COMPLETED users with no unclosed old logs, and tick commits ONCE
             dec15 = date(2026, 12, 15)
-            db.add(DailyLog(telegram_chat_id=U1, log_date=dec15, status="COMPLETED", problems_solved_count=1))
+            db.add(DailyLog(telegram_chat_id=U1, log_date=dec15, status="COMPLETED", problems_solved_count=1, completion_notified=True))
             db.add(DailyLog(telegram_chat_id=U2, log_date=dec15, status="PENDING", problems_solved_count=0))
             db.commit()
 
@@ -424,8 +423,8 @@ def _check_error_isolation_logging_and_overnight_rollover() -> None:
             finally:
                 event.remove(engine, "before_cursor_execute", count_selects)
 
-            # Batched tick: 1 today-log query + 1 old-logs query + 1 solved_problems query = 3 SELECTs, 1 commit!
-            assert select_count == 3, f"Expected 3 batched SELECTs, got {select_count}"
+            # Batched tick: 1 retry-notifications query + 1 today-log + 1 old-logs + 1 solved_problems = 4 SELECTs, 1 commit!
+            assert select_count == 4, f"Expected 4 batched SELECTs, got {select_count}"
             assert commit_count == 1, f"Expected 1 commit at end of tick, got {commit_count}"
     finally:
         tick_logger.removeHandler(handler)

@@ -9,7 +9,7 @@ from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session
 
-from app.codeforces import classify_contest, fetch_upcoming_contests
+from app.codeforces import CFRateLimited, CFUnavailable, classify_contest, fetch_upcoming_contests
 from app.models import ContestAlert, User
 from app.telegram_send import send_message
 from app.timeutils import IST, now_ist as current_now_ist
@@ -167,7 +167,11 @@ def run_contest_alerts(
         return {"checked": 0, "sent_to": 0, "skipped": "quiet_hours"}
 
     if contests is None:
-        contests = fetch_upcoming_contests()
+        try:
+            contests = fetch_upcoming_contests()
+        except (CFRateLimited, CFUnavailable) as exc:
+            logger.warning("Codeforces busy during contest alerts: %s", exc)
+            return {"checked": 0, "sent_to": 0, "skipped": "cf_busy"}
         if contests is None:
             return {"checked": 0, "sent_to": 0, "skipped": "cf_error"}
 

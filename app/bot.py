@@ -27,6 +27,8 @@ from app.callbacks import (
     handle_callback,
 )
 from app.codeforces import (
+    CFRateLimited,
+    CFUnavailable,
     classify_contest,
     fetch_upcoming_contests,
     fetch_user_info,
@@ -326,7 +328,12 @@ def _handle_streak_with_milestone_sync(chat_id: int) -> tuple[str, str | None]:
         if user is None or not user.cf_handle:
             return build_unregistered_screen()[0], None
 
-        poll_result = poll_user(db, user)
+        try:
+            poll_result = poll_user(db, user)
+            cf_busy = False
+        except (CFRateLimited, CFUnavailable):
+            poll_result = "skipped"
+            cf_busy = True
         db.refresh(user)
 
         now_ist = current_now_ist()
@@ -365,9 +372,13 @@ def _handle_streak_with_milestone_sync(chat_id: int) -> tuple[str, str | None]:
                 complete_day_and_notify(db, user, today_log, send_milestone=False)
 
         warning = (
-            "Codeforces couldn't be checked right now; numbers may be slightly behind."
-            if poll_result in ("skipped", "error")
-            else None
+            "Codeforces is busy, try again in a minute."
+            if cf_busy
+            else (
+                "Codeforces couldn't be checked right now; numbers may be slightly behind."
+                if poll_result in ("skipped", "error")
+                else None
+            )
         )
         reply = streak_message(
             user.cf_handle,
@@ -638,7 +649,14 @@ def _handle_contests_screen_sync(
     chat_id: int | None = None, show_all: bool = False
 ) -> tuple[str, InlineKeyboardMarkup]:
     """Fetch upcoming Codeforces contests and render clean one-line-per-contest screen."""
-    contests = fetch_upcoming_contests()
+    try:
+        contests = fetch_upcoming_contests()
+    except (CFRateLimited, CFUnavailable):
+        return build_contests_screen(
+            [],
+            title_label="Upcoming Contests",
+            empty_hint="Codeforces is busy, try again in a minute.",
+        )
     if contests is None:
         return build_contests_screen(
             [],
@@ -707,7 +725,12 @@ def _handle_syncstreak_sync(chat_id: int) -> str:
         if user is None or not user.cf_handle:
             return build_unregistered_screen()[0]
 
-        poll_result = poll_user(db, user)
+        try:
+            poll_result = poll_user(db, user)
+            cf_busy = False
+        except (CFRateLimited, CFUnavailable):
+            poll_result = "skipped"
+            cf_busy = True
         db.refresh(user)
         if poll_result == "completed":
             today_log = db.scalar(
@@ -724,7 +747,9 @@ def _handle_syncstreak_sync(chat_id: int) -> str:
             f"🔄 <b>Streak recalculated:</b> current {backfill['current_streak']} days, "
             f"longest {backfill['longest_streak']} days."
         )
-        if poll_result in ("skipped", "error"):
+        if cf_busy:
+            reply += "\n⚠️ Codeforces is busy, try again in a minute."
+        elif poll_result in ("skipped", "error"):
             reply += "\n⚠️ Codeforces could not be checked for today."
         return reply
 
@@ -880,7 +905,7 @@ async def register_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -
             return
         if outcome == "error":
             await update.effective_message.reply_text(
-                "Codeforces is slow right now, try again in a minute."
+                "Codeforces is busy, try again in a minute."
             )
             return
 
@@ -1142,7 +1167,7 @@ async def _handle_onboarding_handle_text(
 
     if outcome == "error":
         prompt, markup = build_onboarding_ask_handle_screen(
-            "Codeforces is slow right now, try again in a minute."
+            "Codeforces is busy, try again in a minute."
         )
         await update.effective_message.reply_text(prompt, reply_markup=markup)
         return

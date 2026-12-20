@@ -10,7 +10,7 @@ from sqlalchemy import func, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session
 
-from app.codeforces import fetch_problemset
+from app.codeforces import CFRateLimited, CFUnavailable, fetch_problemset
 from app.models import ProblemCache, SolvedProblem, User
 from app.timeutils import IST, now_ist as current_now_ist
 
@@ -26,7 +26,11 @@ def _to_ist(dt: datetime) -> datetime:
 
 def sync_problems_cache(db: Session, *, commit: bool = True) -> str:
     """Fetch full Codeforces problemset and bulk upsert into problems_cache."""
-    problems = fetch_problemset()
+    try:
+        problems = fetch_problemset()
+    except (CFRateLimited, CFUnavailable) as exc:
+        logger.warning("Codeforces busy during problemset sync: %s", exc)
+        return "skipped"
     if problems is None:
         return "skipped"
 

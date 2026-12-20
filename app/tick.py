@@ -10,7 +10,7 @@ from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session, aliased
 
 from app.cache import cache_needs_sync, sync_problems_cache
-from app.codeforces import fetch_upcoming_contests
+from app.codeforces import CFRateLimited, CFUnavailable, fetch_upcoming_contests
 from app.completion import complete_day_and_notify
 from app.contests import run_contest_alerts
 
@@ -30,7 +30,17 @@ from app.ui import build_reminder_reply_markup_dict
 
 logger = logging.getLogger(__name__)
 
-POLL_DELAY_SECONDS = 2.1
+# Stop starting new Codeforces requests near the 50s tick budget so cron runs finish cleanly.
+TICK_TIME_BUDGET_SECONDS = 50.0
+TICK_SOFT_STOP_SECONDS = 45.0
+
+
+def _fair_sort_key(user: User) -> tuple[int, float, int]:
+    """Order never-checked users first, then oldest last_checked_at, then chat ID."""
+    ts = user.last_checked_at
+    if ts is None:
+        return (0, 0.0, int(user.telegram_chat_id))
+    return (1, _to_ist(ts).timestamp(), int(user.telegram_chat_id))
 
 
 def _default_get_active_users(db: Session) -> list[User]:
@@ -39,7 +49,10 @@ def _default_get_active_users(db: Session) -> list[User]:
         db.scalars(
             select(User)
             .where(User.is_active.is_(True), User.cf_handle.is_not(None))
-            .order_by(User.telegram_chat_id)
+            .order_by(
+            User.last_checked_at.asc().nulls_first(),
+            User.telegram_chat_id.asc(),
+        )
         )
     )
 
@@ -77,7 +90,10 @@ def _fetch_active_users_with_today_log(
                 has_unclosed_old,
             ),
         )
-        .order_by(User.telegram_chat_id)
+        .order_by(
+            User.last_checked_at.asc().nulls_first(),
+            User.telegram_chat_id.asc(),
+        )
     )
     return [(user, today_log) for user, today_log in db.execute(stmt).all()]
 
@@ -170,7 +186,10 @@ def _retry_missed_notifications(
             DailyLog.status == "COMPLETED",
             DailyLog.completion_notified.is_(False),
         )
-        .order_by(User.telegram_chat_id)
+        .order_by(
+            User.last_checked_at.asc().nulls_first(),
+            User.telegram_chat_id.asc(),
+        )
     )
     if allowed_chat_ids is not None:
         if not allowed_chat_ids:
@@ -210,6 +229,10 @@ def run_tick(
     """Run one stateless rollover + daily polling/reminder tick in IST with batched DB access."""
     current_ist = current_now_ist() if now_ist is None else _to_ist(now_ist)
     today = current_ist.date()
+    tick_started = time_mod.monotonic()
+
+    def _budget_exhausted() -> bool:
+        return (time_mod.monotonic() - tick_started) >= TICK_SOFT_STOP_SECONDS
 
     # --- 0) RETRY MISSED NOTIFICATIONS for today's COMPLETED rows ---
     scoped_ids: list[int] | None = None
@@ -297,6 +320,8 @@ def run_tick(
     buddy_alerts_due = 0
     skipped_cf_errors = 0
     errors = retried_errors
+    cf_stopped = False
+    stopped_early = False
 
     # --- a) ROLLOVER: close yesterday (or earlier unclosed day) after 00:05 IST ---
     rollover_candidates: list[tuple[User, DailyLog]] = []
@@ -313,7 +338,20 @@ def run_tick(
         if current_ist >= rollover_cutoff:
             rollover_candidates.append((user, pending_old_log))
 
-    for idx, (user, old_log) in enumerate(rollover_candidates):
+    rollover_candidates.sort(key=lambda pair: _fair_sort_key(pair[0]))
+
+    for user, old_log in rollover_candidates:
+        if cf_stopped:
+            break
+        if _budget_exhausted():
+            stopped_early = True
+            logger.warning(
+                "Tick time budget (%.0fs) nearly reached during rollover; stopping early after %d user(s).",
+                TICK_TIME_BUDGET_SECONDS,
+                len(polled_chat_ids),
+            )
+            break
+
         chat_id = user.telegram_chat_id
         try:
             res = poll_user(
@@ -376,14 +414,21 @@ def run_tick(
                         )
                         if warn_res == "error":
                             errors += 1
+        except (CFRateLimited, CFUnavailable) as exc:
+            cf_stopped = True
+            stopped_early = True
+            skipped_cf_errors += 1
+            logger.warning(
+                "Codeforces unavailable (%s); stopping polling for this tick after %d user(s).",
+                exc,
+                len(polled_chat_ids),
+            )
+            break
         except Exception:
             errors += 1
             logger.exception("Unhandled error during rollover for chat_id=%s", chat_id)
 
-        if idx < len(rollover_candidates) - 1:
-            time_mod.sleep(POLL_DELAY_SECONDS)
-
-    # --- b) TODAY: poll every active user not yet COMPLETED or MISSED ---
+    # --- b) TODAY: poll every active user not yet COMPLETED or MISSED (oldest last_checked_at first) ---
     today_candidates: list[User] = []
     for user, today_log in users_and_today:
         if not user.is_active:
@@ -392,9 +437,21 @@ def run_tick(
             continue
         today_candidates.append(user)
 
+    today_candidates.sort(key=_fair_sort_key)
     now_minutes = current_ist.hour * 60 + current_ist.minute
 
-    for idx, user in enumerate(today_candidates):
+    for user in today_candidates:
+        if cf_stopped:
+            break
+        if _budget_exhausted():
+            stopped_early = True
+            logger.warning(
+                "Tick time budget (%.0fs) nearly reached; stopping early after %d user(s).",
+                TICK_TIME_BUDGET_SECONDS,
+                len(polled_chat_ids),
+            )
+            break
+
         chat_id = user.telegram_chat_id
         try:
             today_log = today_logs_by_user.get(chat_id)
@@ -498,38 +555,56 @@ def run_tick(
                     else:
                         if today_log.status != "PENDING":
                             today_log.status = "PENDING"
+        except (CFRateLimited, CFUnavailable) as exc:
+            cf_stopped = True
+            stopped_early = True
+            skipped_cf_errors += 1
+            logger.warning(
+                "Codeforces unavailable (%s); stopping polling for this tick after %d user(s).",
+                exc,
+                len(polled_chat_ids),
+            )
+            break
         except Exception:
             errors += 1
             logger.exception("Unhandled error during daily tick for chat_id=%s", chat_id)
 
-        if idx < len(today_candidates) - 1:
-            time_mod.sleep(POLL_DELAY_SECONDS)
-
-    # --- c) DAILY CACHE SYNC: runs at end so polling/messaging is never delayed ---
+    # --- c) DAILY CACHE SYNC: runs at end if CF is healthy and budget remains ---
     cache_sync = "not_needed"
-    try:
-        if cache_needs_sync(db, current_ist):
-            cache_sync = sync_problems_cache(db, commit=False)
-    except Exception:
-        errors += 1
-        logger.exception("Unexpected error during problems_cache sync in run_tick")
-        cache_sync = "skipped"
-
-    # --- d) UPCOMING DIV. 3 / DIV. 4 CONTEST ALERTS (only when sending real messages) ---
-    contest_alerts: dict[str, Any] = {"checked": 0, "sent_to": 0, "skipped": "dry_run"}
-    if not dry_run_messages:
+    if cf_stopped or _budget_exhausted():
+        cache_sync = "deferred"
+    else:
         try:
-            upcoming = fetch_upcoming_contests()
-            if upcoming is None:
-                contest_alerts = {"checked": 0, "sent_to": 0, "skipped": "cf_error"}
-            else:
-                contest_alerts = run_contest_alerts(
-                    db, current_ist, contests=upcoming, commit=False
-                )
+            if cache_needs_sync(db, current_ist):
+                cache_sync = sync_problems_cache(db, commit=False)
         except Exception:
             errors += 1
-            logger.exception("Unexpected error during contest alerts in run_tick")
-            contest_alerts = {"checked": 0, "sent_to": 0, "skipped": "error"}
+            logger.exception("Unexpected error during problems_cache sync in run_tick")
+            cache_sync = "skipped"
+
+    # --- d) UPCOMING CONTEST ALERTS (only when sending real messages, CF healthy, budget left) ---
+    contest_alerts: dict[str, Any] = {"checked": 0, "sent_to": 0, "skipped": "dry_run"}
+    if not dry_run_messages:
+        if cf_stopped or _budget_exhausted():
+            contest_alerts = {"checked": 0, "sent_to": 0, "skipped": "deferred"}
+        else:
+            try:
+                upcoming = fetch_upcoming_contests()
+                if upcoming is None:
+                    contest_alerts = {"checked": 0, "sent_to": 0, "skipped": "cf_error"}
+                else:
+                    contest_alerts = run_contest_alerts(
+                        db, current_ist, contests=upcoming, commit=False
+                    )
+            except (CFRateLimited, CFUnavailable) as exc:
+                cf_stopped = True
+                stopped_early = True
+                logger.warning("Codeforces unavailable during contest alerts: %s", exc)
+                contest_alerts = {"checked": 0, "sent_to": 0, "skipped": "cf_busy"}
+            except Exception:
+                errors += 1
+                logger.exception("Unexpected error during contest alerts in run_tick")
+                contest_alerts = {"checked": 0, "sent_to": 0, "skipped": "error"}
 
     # --- e) SINGLE COMMIT at end of tick ---
     if db.in_transaction():
@@ -543,11 +618,12 @@ def run_tick(
     users_checked = len(polled_chat_ids)
     reminders_sent = reminders_due + final_calls_due
     logger.info(
-        "Tick summary: users_checked=%s reminders_sent=%s errors=%s "
+        "Tick summary: users_checked=%s reminders_sent=%s errors=%s stopped_early=%s "
         "(completed=%s newly_missed=%s final_calls=%s skipped_cf=%s cache_sync=%s)",
         users_checked,
         reminders_sent,
         errors,
+        stopped_early,
         completed_today,
         newly_missed,
         final_calls_due,
@@ -556,6 +632,9 @@ def run_tick(
     )
 
     return {
+        "ok": True,
+        "checked": users_checked,
+        "stopped_early": stopped_early,
         "users_polled": users_checked,
         "completed_today": completed_today,
         "newly_missed": newly_missed,

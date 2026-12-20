@@ -15,6 +15,7 @@ from telegram.error import BadRequest
 from telegram.ext import ContextTypes
 
 from app.cache import known_tags, recommend_problem, top_tags
+from app.codeforces import CFRateLimited, CFUnavailable
 from app.completion import complete_day_and_notify
 from app.config import PUBLIC_URL
 from app.database import SessionLocal
@@ -581,7 +582,13 @@ def _process_callback_sync(
                     )
                 _chk_last_ts[chat_id] = now_mono
 
-            poll_result = poll_user(db, user)
+            try:
+                poll_result = poll_user(db, user)
+            except (CFRateLimited, CFUnavailable):
+                return CallbackOutcome(
+                    alert="Codeforces is busy, try again in a minute.",
+                    show_alert=True,
+                )
             if poll_result in ("skipped", "error"):
                 return CallbackOutcome(
                     alert="Codeforces could not be checked right now. Try again shortly.",

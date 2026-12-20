@@ -9,13 +9,15 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session
 
 from app.codeforces import (
+    CFRateLimited,
+    CFUnavailable,
     fetch_all_submissions,
     fetch_recent_submissions,
     problem_key,
     todays_new_solves,
 )
 from app.models import DailyLog, SolvedProblem, User
-from app.timeutils import IST, ist_day_window, today_ist
+from app.timeutils import IST, ist_day_window, now_ist as current_now_ist, today_ist
 
 logger = logging.getLogger(__name__)
 
@@ -48,7 +50,11 @@ def seed_history(db: Session, user: User) -> bool:
     if not user.cf_handle:
         return False
 
-    submissions = fetch_all_submissions(user.cf_handle)
+    try:
+        submissions = fetch_all_submissions(user.cf_handle)
+    except (CFRateLimited, CFUnavailable) as exc:
+        logger.warning("Codeforces busy while seeding history for chat_id=%s: %s", user.telegram_chat_id, exc)
+        return False
     if submissions is None:
         return False
 
@@ -240,6 +246,7 @@ def poll_user(
                 )
 
             daily_log.problems_solved_count = solved_count
+            user.last_checked_at = current_now_ist()
             if solved_count >= daily_goal:
                 # Guard ensures streak is incremented at most once per day.
                 if daily_log.status != "COMPLETED":
@@ -264,6 +271,10 @@ def poll_user(
                 solved_rows.append((row["problem_key"], row["solved_at"]))
 
         return outcome
+    except (CFRateLimited, CFUnavailable):
+        if commit:
+            db.rollback()
+        raise
     except Exception:
         if commit:
             db.rollback()

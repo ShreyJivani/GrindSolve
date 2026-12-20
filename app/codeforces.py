@@ -17,9 +17,18 @@ CF_API_BASE = "https://codeforces.com/api/"
 CF_HEADERS = {"User-Agent": "GrindSolve/1.0"}
 CF_TIMEOUT_SECONDS = 10
 CF_MIN_INTERVAL_SECONDS = 2.1
+CF_RETRY_BACKOFFS: tuple[float, ...] = (3.0, 6.0, 12.0)
 
 _rate_lock = threading.Lock()
 _last_request_ts: float | None = None
+
+
+class CFUnavailable(Exception):
+    """Raised when Codeforces times out or is unavailable after all retries."""
+
+
+class CFRateLimited(CFUnavailable):
+    """Raised when Codeforces keeps returning rate limit ('Call limit exceeded' or HTTP 429)."""
 
 
 def _cf_get(
@@ -27,76 +36,151 @@ def _cf_get(
     params: dict[str, Any] | None = None,
     timeout: float = CF_TIMEOUT_SECONDS,
 ) -> tuple[bool, Any]:
-    """Perform a rate-limited GET against Codeforces API, returning (ok, data_or_error)."""
+    """Single process-wide throttled GET against Codeforces API with 3-step backoff.
+
+    Enforces >= 2.1s between ANY two Codeforces requests and a hard 10s request timeout.
+    Retries up to 3 times (3s, 6s, 12s) on 'Call limit exceeded', HTTP 429, or timeout.
+    Raises CFRateLimited / CFUnavailable once retries are exhausted.
+    """
     global _last_request_ts
 
     url = f"{CF_API_BASE}{path.lstrip('/')}"
+    hard_timeout = min(float(timeout), float(CF_TIMEOUT_SECONDS))
+    max_attempts = len(CF_RETRY_BACKOFFS) + 1
 
-    # Serialize requests and enforce >= 2.1s between any two Codeforces API calls.
+    # Hold the module lock across request + retry backoff so no concurrent thread slips through.
     with _rate_lock:
-        if _last_request_ts is not None:
-            elapsed = time.monotonic() - _last_request_ts
-            if elapsed < CF_MIN_INTERVAL_SECONDS:
-                time.sleep(CF_MIN_INTERVAL_SECONDS - elapsed)
+        for attempt in range(max_attempts):
+            if _last_request_ts is not None:
+                elapsed = time.monotonic() - _last_request_ts
+                if elapsed < CF_MIN_INTERVAL_SECONDS:
+                    time.sleep(CF_MIN_INTERVAL_SECONDS - elapsed)
 
-        try:
-            resp = requests.get(
-                url,
-                params=params,
-                headers=CF_HEADERS,
-                timeout=timeout,
-            )
-        except requests.Timeout as exc:
-            logger.warning("Codeforces timeout on %s: %s", path, exc)
-            return False, f"Timeout: {exc}"
-        except requests.RequestException as exc:
-            logger.warning("Codeforces network error on %s: %s", path, exc)
-            return False, f"Network error: {exc}"
-        except Exception as exc:
-            logger.warning("Codeforces unexpected request error on %s: %s", path, exc)
-            return False, f"Unexpected error: {exc}"
-        finally:
-            _last_request_ts = time.monotonic()
+            retry_exc: CFUnavailable | None = None
+            retry_reason = ""
+            resp = None
 
-    if resp.status_code >= 500:
-        logger.warning("Codeforces HTTP %s on %s", resp.status_code, path)
-        return False, f"HTTP {resp.status_code}"
+            try:
+                resp = requests.get(
+                    url,
+                    params=params,
+                    headers=CF_HEADERS,
+                    timeout=hard_timeout,
+                )
+            except requests.Timeout as exc:
+                retry_reason = f"timeout ({exc})"
+                retry_exc = CFUnavailable(f"Codeforces timeout on {path}")
+            except requests.RequestException as exc:
+                logger.warning("Codeforces network error on %s: %s", path, exc)
+                return False, f"Network error: {exc}"
+            except Exception as exc:
+                logger.warning("Codeforces unexpected request error on %s: %s", path, exc)
+                return False, f"Unexpected error: {exc}"
+            finally:
+                _last_request_ts = time.monotonic()
 
-    try:
-        payload = resp.json()
-    except ValueError as exc:
-        logger.warning("Codeforces invalid JSON (HTTP %s) on %s: %s", resp.status_code, path, exc)
-        return False, f"Invalid JSON (HTTP {resp.status_code})"
+            if retry_exc is not None:
+                if attempt < len(CF_RETRY_BACKOFFS):
+                    wait_s = CF_RETRY_BACKOFFS[attempt]
+                    logger.warning(
+                        "Codeforces %s on %s (attempt %d/%d); waiting %.0fs before retry.",
+                        retry_reason,
+                        path,
+                        attempt + 1,
+                        max_attempts,
+                        wait_s,
+                    )
+                    time.sleep(wait_s)
+                    continue
+                logger.warning(
+                    "Codeforces %s on %s persisted after %d retries; giving up.",
+                    retry_reason,
+                    path,
+                    len(CF_RETRY_BACKOFFS),
+                )
+                raise retry_exc
 
-    if not isinstance(payload, dict):
-        logger.warning("Codeforces unexpected payload type on %s", path)
-        return False, "Unexpected payload format"
+            assert resp is not None
+            if resp.status_code == 429:
+                if attempt < len(CF_RETRY_BACKOFFS):
+                    wait_s = CF_RETRY_BACKOFFS[attempt]
+                    logger.warning(
+                        "Codeforces HTTP 429 on %s (attempt %d/%d); waiting %.0fs before retry.",
+                        path,
+                        attempt + 1,
+                        max_attempts,
+                        wait_s,
+                    )
+                    time.sleep(wait_s)
+                    continue
+                logger.warning(
+                    "Codeforces HTTP 429 on %s persisted after %d retries; giving up.",
+                    path,
+                    len(CF_RETRY_BACKOFFS),
+                )
+                raise CFRateLimited(f"Codeforces HTTP 429 on {path}")
 
-    status = payload.get("status")
-    comment = str(payload.get("comment") or "")
+            if resp.status_code >= 500:
+                logger.warning("Codeforces HTTP %s on %s", resp.status_code, path)
+                return False, f"HTTP {resp.status_code}"
 
-    if "limit exceeded" in comment.lower():
-        logger.warning("Codeforces rate limit exceeded on %s: %s", path, comment)
-        return False, comment
+            try:
+                payload = resp.json()
+            except ValueError as exc:
+                logger.warning(
+                    "Codeforces invalid JSON (HTTP %s) on %s: %s",
+                    resp.status_code,
+                    path,
+                    exc,
+                )
+                return False, f"Invalid JSON (HTTP {resp.status_code})"
 
-    if status != "OK":
-        logger.warning(
-            "Codeforces API status=%s on %s: %s",
-            status,
-            path,
-            comment or f"HTTP {resp.status_code}",
-        )
-        return False, comment or f"Status {status} (HTTP {resp.status_code})"
+            if not isinstance(payload, dict):
+                logger.warning("Codeforces unexpected payload type on %s", path)
+                return False, "Unexpected payload format"
 
-    if resp.status_code >= 400:
-        logger.warning("Codeforces HTTP %s on %s", resp.status_code, path)
-        return False, f"HTTP {resp.status_code}"
+            status = payload.get("status")
+            comment = str(payload.get("comment") or "")
 
-    return True, payload.get("result")
+            if "limit exceeded" in comment.lower():
+                if attempt < len(CF_RETRY_BACKOFFS):
+                    wait_s = CF_RETRY_BACKOFFS[attempt]
+                    logger.warning(
+                        "Codeforces rate limit on %s (attempt %d/%d); waiting %.0fs before retry.",
+                        path,
+                        attempt + 1,
+                        max_attempts,
+                        wait_s,
+                    )
+                    time.sleep(wait_s)
+                    continue
+                logger.warning(
+                    "Codeforces rate limit on %s persisted after %d retries; giving up.",
+                    path,
+                    len(CF_RETRY_BACKOFFS),
+                )
+                raise CFRateLimited(comment or f"Codeforces rate limit on {path}")
+
+            if status != "OK":
+                logger.warning(
+                    "Codeforces API status=%s on %s: %s",
+                    status,
+                    path,
+                    comment or f"HTTP {resp.status_code}",
+                )
+                return False, comment or f"Status {status} (HTTP {resp.status_code})"
+
+            if resp.status_code >= 400:
+                logger.warning("Codeforces HTTP %s on %s", resp.status_code, path)
+                return False, f"HTTP {resp.status_code}"
+
+            return True, payload.get("result")
+
+    raise CFUnavailable(f"Codeforces unavailable on {path}")
 
 
 def fetch_user_info(handle: str) -> dict[str, Any]:
-    """Fetch Codeforces user.info via the shared throttled client (10s timeout, never raises).
+    """Fetch Codeforces user.info via the shared throttled client (10s hard timeout).
 
     Returns {"status": "valid" | "not_found" | "error", "handle": str, "rating": int | None}.
     """
@@ -106,6 +190,9 @@ def fetch_user_info(handle: str) -> dict[str, Any]:
 
     try:
         ok, data = _cf_get("user.info", {"handles": cleaned}, timeout=CF_TIMEOUT_SECONDS)
+    except (CFRateLimited, CFUnavailable) as exc:
+        logger.warning("Codeforces busy during user.info: %s", exc)
+        return {"status": "error", "handle": cleaned, "rating": None, "busy": True}
     except Exception as exc:
         logger.warning("Unexpected error in fetch_user_info (%s)", type(exc).__name__)
         return {"status": "error", "handle": cleaned, "rating": None}
@@ -156,7 +243,7 @@ def fetch_all_submissions(handle: str) -> list[dict[str, Any]] | None:
 
 def fetch_problemset() -> list[dict[str, Any]] | None:
     """Fetch the full Codeforces problemset merged with solvedCount statistics."""
-    ok, data = _cf_get("problemset.problems", timeout=30)
+    ok, data = _cf_get("problemset.problems", timeout=CF_TIMEOUT_SECONDS)
     if not ok or not isinstance(data, dict):
         return None
 
