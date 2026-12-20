@@ -1,6 +1,6 @@
 # GrindSolve
 
-Codeforces Streak & Accountability Bot built with FastAPI, SQLAlchemy 2.x, Neon PostgreSQL, and `python-telegram-bot` (webhook mode), using IST (`Asia/Kolkata`) day boundaries.
+GrindSolve is a Telegram bot that checks your Codeforces account automatically, reminds you if you haven't solved a problem today, and helps you stay consistent. Built with FastAPI, PostgreSQL (Neon) and python-telegram-bot, with every day measured in IST.
 
 ## Local Setup (Windows PowerShell)
 
