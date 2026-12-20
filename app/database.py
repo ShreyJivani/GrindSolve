@@ -142,6 +142,20 @@ def ensure_last_checked_at_column() -> None:
         )
 
 
+def ensure_system_state_table() -> None:
+    """Safely create the system_state table for admin alerts and tick health tracking."""
+    with engine.begin() as conn:
+        conn.execute(
+            text(
+                "CREATE TABLE IF NOT EXISTS system_state ("
+                "key VARCHAR(64) PRIMARY KEY, "
+                "value TEXT NOT NULL DEFAULT '', "
+                "updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()"
+                ")"
+            )
+        )
+
+
 def init_db() -> None:
     """Register all ORM models and create missing database tables."""
     import app.models  # noqa: F401 - ensure models are registered on Base.metadata
@@ -149,3 +163,4 @@ def init_db() -> None:
     Base.metadata.create_all(bind=engine)
     ensure_completion_notified_column()
     ensure_last_checked_at_column()
+    ensure_system_state_table()

@@ -9,6 +9,7 @@ from sqlalchemy import and_, exists, or_, select
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session, aliased
 
+from app.admin_alerts import record_cf_failure, record_tick_success, send_admin_alert
 from app.cache import cache_needs_sync, sync_problems_cache
 from app.codeforces import CFRateLimited, CFUnavailable, fetch_upcoming_contests
 from app.completion import complete_day_and_notify
@@ -306,6 +307,16 @@ def run_tick(
         )
     except OperationalError:
         db.rollback()
+        try:
+            send_admin_alert(
+                "db_down",
+                "Database could not be reached after cold-start retries.",
+                db=None,
+                now_ist=current_ist,
+                use_db_cooldown=False,
+            )
+        except Exception:
+            pass
         raise
 
     today_logs_by_user: dict[int, DailyLog] = {
@@ -321,6 +332,7 @@ def run_tick(
     skipped_cf_errors = 0
     errors = retried_errors
     cf_stopped = False
+    cf_failure_reason = ""
     stopped_early = False
 
     # --- a) ROLLOVER: close yesterday (or earlier unclosed day) after 00:05 IST ---
@@ -416,6 +428,7 @@ def run_tick(
                             errors += 1
         except (CFRateLimited, CFUnavailable) as exc:
             cf_stopped = True
+            cf_failure_reason = "rate limit" if isinstance(exc, CFRateLimited) else "unavailable"
             stopped_early = True
             skipped_cf_errors += 1
             logger.warning(
@@ -557,6 +570,7 @@ def run_tick(
                             today_log.status = "PENDING"
         except (CFRateLimited, CFUnavailable) as exc:
             cf_stopped = True
+            cf_failure_reason = "rate limit" if isinstance(exc, CFRateLimited) else "unavailable"
             stopped_early = True
             skipped_cf_errors += 1
             logger.warning(
@@ -598,6 +612,7 @@ def run_tick(
                     )
             except (CFRateLimited, CFUnavailable) as exc:
                 cf_stopped = True
+                cf_failure_reason = "rate limit" if isinstance(exc, CFRateLimited) else "unavailable"
                 stopped_early = True
                 logger.warning("Codeforces unavailable during contest alerts: %s", exc)
                 contest_alerts = {"checked": 0, "sent_to": 0, "skipped": "cf_busy"}
@@ -614,6 +629,16 @@ def run_tick(
             db.rollback()
             errors += 1
             logger.exception("Failed committing final tick transaction")
+
+    # --- f) Record operational health & trigger/recover admin alerts (never crashes tick) ---
+    if not dry_run_messages:
+        try:
+            if cf_stopped:
+                record_cf_failure(db, cf_failure_reason or "unavailable", current_ist)
+            elif not stopped_early:
+                record_tick_success(db, current_ist)
+        except Exception:
+            logger.warning("Admin alert/status update failed at end of tick")
 
     users_checked = len(polled_chat_ids)
     reminders_sent = reminders_due + final_calls_due

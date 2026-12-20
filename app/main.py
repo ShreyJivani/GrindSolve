@@ -15,15 +15,18 @@ from typing import Any
 from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
+from sqlalchemy.exc import OperationalError
 from telegram import BotCommand, MenuButtonCommands, Update
 
 from app.admin import api_router as admin_api_router, page_router as admin_page_router
+from app.admin_alerts import send_admin_alert
 from app.bot import build_application
 from app.config import PUBLIC_URL, TICK_SECRET, WEBHOOK_SECRET, settings  # noqa: F401
 from app.database import (
     SessionLocal,
     ensure_completion_notified_column,
     ensure_last_checked_at_column,
+    ensure_system_state_table,
     init_db,
     run_with_db_retry,
 )  # noqa: F401
@@ -66,6 +69,7 @@ async def lifespan(fastapi_app: FastAPI) -> AsyncIterator[None]:
     try:
         await asyncio.to_thread(ensure_completion_notified_column)
         await asyncio.to_thread(ensure_last_checked_at_column)
+        await asyncio.to_thread(ensure_system_state_table)
     except Exception as exc:
         logger.warning(
             "Startup migration failed (%s)",
@@ -233,8 +237,28 @@ def _run_tick_worker() -> None:
     """Run one tick in the background, logging full tracebacks on error, always releasing the lock."""
     try:
         _run_tick_sync()
-    except Exception:
+    except OperationalError:
+        logger.exception("Database error during background /tick execution")
+        try:
+            send_admin_alert(
+                "db_down",
+                "Database could not be reached after cold-start retries.",
+                db=None,
+                use_db_cooldown=False,
+            )
+        except Exception:
+            pass
+    except Exception as exc:
         logger.exception("Unhandled error during background /tick execution")
+        try:
+            send_admin_alert(
+                "tick_error",
+                f"/tick raised an unexpected error ({type(exc).__name__}).",
+                db=None,
+                use_db_cooldown=True,
+            )
+        except Exception:
+            pass
     finally:
         _tick_lock.release()
 

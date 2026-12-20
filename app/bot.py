@@ -20,6 +20,7 @@ from telegram.ext import (
 )
 from telegram.request import HTTPXRequest
 
+from app.admin_alerts import get_admin_chat_id, get_system_status
 from app.cache import known_tags, recommend_problem
 from app.callbacks import (
     _load_main_menu_for_user,
@@ -65,6 +66,7 @@ from app.timeutils import now_ist as current_now_ist, today_ist
 from app.ui import (
     BOTTOM_KEYBOARD,
     PERSISTENT_BUTTON_LABELS,
+    build_admin_status_card,
     build_buddy_request_screen,
     build_contests_screen,
     build_error_screen,
@@ -1223,6 +1225,25 @@ async def _handle_onboarding_handle_text(
     )
 
 
+def _handle_status_sync() -> str:
+    with SessionLocal() as db:
+        return build_admin_status_card(get_system_status(db))
+
+
+async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Hidden admin-only /status command; silently ignores everyone else."""
+    if update.effective_chat is None or update.effective_message is None:
+        return
+    admin_id = get_admin_chat_id()
+    if admin_id is None or update.effective_chat.id != admin_id:
+        return
+    try:
+        card = await asyncio.to_thread(_handle_status_sync)
+        await update.effective_message.reply_text(card, parse_mode=ParseMode.HTML)
+    except Exception:
+        await _safe_reply_error(update, "/status")
+
+
 async def keyboard_tap_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Handle onboarding handle text input and exact persistent bottom button taps."""
     if update.effective_chat is None or update.effective_message is None:
@@ -1321,6 +1342,7 @@ def build_application(force_ipv4: bool = False) -> Application:
     application.add_handler(CommandHandler("recommend", recommend_command))
     application.add_handler(CommandHandler("contests", contests_command))
     application.add_handler(CommandHandler("leaderboard", leaderboard_command))
+    application.add_handler(CommandHandler("status", status_command))
     application.add_handler(CallbackQueryHandler(handle_callback))
     application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, keyboard_tap_handler))
     application.add_error_handler(_global_error_handler)

@@ -443,6 +443,29 @@ def error_message(detail: str | None = None) -> str:
     return "⚠️ Something went wrong, please try again."
 
 
+def build_admin_status_card(status: dict[str, Any]) -> str:
+    """Build clean HTML status card for the hidden admin-only /status command."""
+    last_tick = html.escape(str(status.get("last_successful_tick_ist") or "Never"))
+    mins_since = status.get("minutes_since_last_tick")
+    mins_label = f"{mins_since}m ago" if isinstance(mins_since, int) else "n/a"
+    active_users = _safe_int(status.get("active_users"), 0)
+    cf_fails = _safe_int(status.get("consecutive_cf_failures"), 0)
+    last_type = status.get("last_alert_type")
+    last_at = status.get("last_alert_ist") or "None"
+    alert_line = (
+        f"<b>{html.escape(str(last_type))}</b> ({html.escape(str(last_at))})"
+        if last_type
+        else "None"
+    )
+    body = (
+        f"Last tick: <b>{last_tick}</b> ({mins_label})\n"
+        f"Active users: <b>{active_users}</b>\n"
+        f"CF failures in a row: <b>{cf_fails}</b>\n"
+        f"Last alert: {alert_line}"
+    )
+    return _card("🩺", "System Status", body)
+
+
 def recommend_problem_message(
     problem: dict[str, object],
     *,

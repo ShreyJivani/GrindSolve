@@ -29,6 +29,19 @@ class Settings:
     public_url: str
     admin_password: str
     session_secret: str
+    admin_chat_id: int | None
+
+
+def _parse_optional_chat_id(raw: str) -> int | None:
+    """Parse an optional numeric Telegram chat ID safely, returning None if blank or invalid."""
+    cleaned = raw.strip()
+    if not cleaned:
+        return None
+    try:
+        val = int(cleaned)
+    except ValueError:
+        return None
+    return val if val != 0 else None
 
 
 def load_settings() -> Settings:
@@ -41,6 +54,7 @@ def load_settings() -> Settings:
     public_url = os.getenv("PUBLIC_URL", "").strip().rstrip("/")
     admin_password = os.getenv("ADMIN_PASSWORD", "").strip()
     session_secret = os.getenv("SESSION_SECRET", "").strip()
+    admin_chat_id = _parse_optional_chat_id(os.getenv("ADMIN_CHAT_ID", ""))
 
     missing: list[str] = []
     if not telegram_bot_token:
@@ -65,6 +79,7 @@ def load_settings() -> Settings:
         public_url=public_url,
         admin_password=admin_password,
         session_secret=session_secret,
+        admin_chat_id=admin_chat_id,
     )
 
 
@@ -74,3 +89,4 @@ WEBHOOK_SECRET = settings.webhook_secret
 PUBLIC_URL = settings.public_url
 ADMIN_PASSWORD = settings.admin_password
 SESSION_SECRET = settings.session_secret
+ADMIN_CHAT_ID = settings.admin_chat_id

@@ -19,6 +19,7 @@ from sqlalchemy import delete, func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from app.admin_alerts import get_system_status
 import app.config as app_config
 from app.database import SessionLocal, run_with_db_retry
 from app.models import ContestAlert, DailyLog, SolvedProblem, User
@@ -672,6 +673,21 @@ def admin_logout() -> JSONResponse:
         samesite="strict",
     )
     return resp
+
+
+def _get_status_sync() -> dict[str, Any]:
+    def _query() -> dict[str, Any]:
+        with SessionLocal() as db:
+            return get_system_status(db)
+
+    return run_with_db_retry(_query, operation="admin get system status")
+
+
+@api_router.get("/status")
+async def admin_get_status() -> JSONResponse:
+    """Return read-only operational status (last tick, CF failures, last alert)."""
+    data = await asyncio.to_thread(_get_status_sync)
+    return JSONResponse(content=data)
 
 
 @api_router.get("/users")

@@ -119,6 +119,36 @@
   color: var(--accent-strong);
 }
 
+/* Read-only system status block */
+.status-panel {
+  padding: 14px 16px;
+  margin-bottom: 14px;
+}
+
+.status-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.status-item {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.status-value {
+  font-size: 0.94rem;
+  font-weight: 600;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.status-warn {
+  color: var(--danger-strong);
+}
+
 /* Main table panel */
 .admin-panel {
   padding: 16px;
@@ -651,6 +681,11 @@
 
   .stat-value {
     font-size: 1.25rem;
+  }
+
+  .status-grid {
+    grid-template-columns: 1fr;
+    gap: 10px;
   }
 
   .users-table thead {

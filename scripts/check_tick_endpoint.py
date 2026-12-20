@@ -423,9 +423,9 @@ def _check_error_isolation_logging_and_overnight_rollover() -> None:
             finally:
                 event.remove(engine, "before_cursor_execute", count_selects)
 
-            # Batched tick: 1 retry-notifications query + 1 today-log + 1 old-logs + 1 solved_problems = 4 SELECTs, 1 commit!
-            assert select_count == 4, f"Expected 4 batched SELECTs, got {select_count}"
-            assert commit_count == 1, f"Expected 1 commit at end of tick, got {commit_count}"
+            # Batched tick: 1 retry + 1 today + 1 old-logs + 1 solved_problems + 1 active_alerts = 5 SELECTs
+            assert select_count == 5, f"Expected 5 batched SELECTs, got {select_count}"
+            assert commit_count == 2, f"Expected 2 commits (tick + record_tick_success), got {commit_count}"
     finally:
         tick_logger.removeHandler(handler)
         tick_logger.setLevel(old_level)

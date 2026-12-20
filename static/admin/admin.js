@@ -8,6 +8,9 @@
   const statTotal = document.getElementById("stat-total");
   const statActive = document.getElementById("stat-active");
   const statDone = document.getElementById("stat-done");
+  const sysLastTick = document.getElementById("sys-last-tick");
+  const sysCfFailures = document.getElementById("sys-cf-failures");
+  const sysLastAlert = document.getElementById("sys-last-alert");
   const usersTbody = document.getElementById("users-tbody");
   const globalAlert = document.getElementById("global-alert");
   const toastEl = document.getElementById("toast");
@@ -506,8 +509,37 @@
     loadUsers();
   });
 
+  async function loadSystemStatus() {
+    if (!sysLastTick || !sysCfFailures || !sysLastAlert) return;
+    try {
+      const s = await apiFetch("/api/admin/status");
+      if (!s) return;
+      const tickLabel = String(s.last_successful_tick_ist || "Never");
+      const mins = typeof s.minutes_since_last_tick === "number"
+        ? " (" + String(s.minutes_since_last_tick) + "m ago)"
+        : "";
+      sysLastTick.textContent = tickLabel + mins;
+
+      const cfFails = Number(s.consecutive_cf_failures || 0);
+      sysCfFailures.textContent = String(cfFails);
+      sysCfFailures.classList.toggle("status-warn", cfFails >= 3);
+
+      if (s.last_alert_type) {
+        sysLastAlert.textContent =
+          String(s.last_alert_type) + " · " + String(s.last_alert_ist || "");
+      } else {
+        sysLastAlert.textContent = "None";
+      }
+    } catch (_) {
+      sysLastTick.textContent = "Unavailable";
+      sysCfFailures.textContent = "—";
+      sysLastAlert.textContent = "—";
+    }
+  }
+
   refreshBtn.addEventListener("click", () => {
     loadUsers();
+    loadSystemStatus();
   });
 
   logoutBtn.addEventListener("click", async () => {
@@ -764,4 +796,5 @@
   });
 
   loadUsers();
+  loadSystemStatus();
 })();
