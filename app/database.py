@@ -156,6 +156,30 @@ def ensure_system_state_table() -> None:
         )
 
 
+def ensure_notifications_sent_table() -> None:
+    """Safely create the notifications_sent deduplication table and cleanup index."""
+    with engine.begin() as conn:
+        conn.execute(
+            text(
+                "CREATE TABLE IF NOT EXISTS notifications_sent ("
+                "id SERIAL PRIMARY KEY, "
+                "telegram_chat_id BIGINT NOT NULL, "
+                "kind VARCHAR(64) NOT NULL, "
+                "period_key VARCHAR(32) NOT NULL, "
+                "created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), "
+                "CONSTRAINT uq_notifications_sent_chat_kind_period "
+                "UNIQUE (telegram_chat_id, kind, period_key)"
+                ")"
+            )
+        )
+        conn.execute(
+            text(
+                "CREATE INDEX IF NOT EXISTS ix_notifications_sent_created_at "
+                "ON notifications_sent (created_at)"
+            )
+        )
+
+
 def init_db() -> None:
     """Register all ORM models and create missing database tables."""
     import app.models  # noqa: F401 - ensure models are registered on Base.metadata
@@ -164,3 +188,4 @@ def init_db() -> None:
     ensure_completion_notified_column()
     ensure_last_checked_at_column()
     ensure_system_state_table()
+    ensure_notifications_sent_table()

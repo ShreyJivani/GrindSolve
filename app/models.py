@@ -225,3 +225,29 @@ class SystemState(Base):
         default=lambda: datetime.now(timezone.utc),
         server_default=func.now(),
     )
+
+
+class NotificationSent(Base):
+    """Deduplication ledger guaranteeing each scheduled notification slot sends at most once."""
+
+    __tablename__ = "notifications_sent"
+    __table_args__ = (
+        UniqueConstraint(
+            "telegram_chat_id",
+            "kind",
+            "period_key",
+            name="uq_notifications_sent_chat_kind_period",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    telegram_chat_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    kind: Mapped[str] = mapped_column(String(64), nullable=False)
+    period_key: Mapped[str] = mapped_column(String(32), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        index=True,
+        default=lambda: datetime.now(timezone.utc),
+        server_default=func.now(),
+    )

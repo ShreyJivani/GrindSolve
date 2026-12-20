@@ -26,6 +26,7 @@ from app.database import (
     SessionLocal,
     ensure_completion_notified_column,
     ensure_last_checked_at_column,
+    ensure_notifications_sent_table,
     ensure_system_state_table,
     init_db,
     run_with_db_retry,
@@ -70,6 +71,7 @@ async def lifespan(fastapi_app: FastAPI) -> AsyncIterator[None]:
         await asyncio.to_thread(ensure_completion_notified_column)
         await asyncio.to_thread(ensure_last_checked_at_column)
         await asyncio.to_thread(ensure_system_state_table)
+        await asyncio.to_thread(ensure_notifications_sent_table)
     except Exception as exc:
         logger.warning(
             "Startup migration failed (%s)",

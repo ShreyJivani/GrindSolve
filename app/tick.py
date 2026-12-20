@@ -1,6 +1,6 @@
 """Stateless daily tick state machine for rollover and IST Telegram notifications."""
 
-from datetime import date, datetime, time, timedelta
+from datetime import date, datetime, time, timedelta, timezone
 import logging
 import time as time_mod
 from typing import Any
@@ -24,6 +24,13 @@ from app.messages import (
     reminder_message,
 )
 from app.models import DailyLog, SolvedProblem, User
+from app.notifications import (
+    claim_notification,
+    cleanup_old_notifications,
+    release_notification,
+    reminder_slot_kind,
+    should_skip_reminders,
+)
 from app.poller import poll_user
 from app.telegram_send import send_message
 from app.timeutils import IST, now_ist as current_now_ist
@@ -127,10 +134,17 @@ def _send_to_user(
     *,
     reply_markup: dict[str, Any] | None = None,
     commit: bool = True,
+    kind: str | None = None,
+    period_key: str | None = None,
 ) -> str:
-    """Send a message to a user and deactivate them if Telegram returns 403 forbidden."""
+    """Atomically claim (if kind/period_key given), send message, handle 403 and retry release."""
+    chat_id = user.telegram_chat_id
+    if kind is not None and period_key is not None:
+        if not claim_notification(chat_id, kind, period_key):
+            return "duplicate"
+
     res = _deliver_message(
-        user.telegram_chat_id,
+        chat_id,
         text,
         dry_run_messages,
         reply_markup=reply_markup,
@@ -141,8 +155,10 @@ def _send_to_user(
             db.commit()
         logger.warning(
             "User chat_id=%s blocked the bot (403); marked is_active=False.",
-            user.telegram_chat_id,
+            chat_id,
         )
+    elif res == "error" and kind is not None and period_key is not None:
+        release_notification(chat_id, kind, period_key)
     return res
 
 
@@ -336,6 +352,12 @@ def run_tick(
     stopped_early = False
 
     # --- a) ROLLOVER: close yesterday (or earlier unclosed day) after 00:05 IST ---
+    if (
+        current_ist.hour == ROLLOVER_HOUR_IST
+        and ROLLOVER_MINUTE_IST <= current_ist.minute <= 20
+    ):
+        cleanup_old_notifications(60, now_utc=current_ist.astimezone(timezone.utc))
+
     rollover_candidates: list[tuple[User, DailyLog]] = []
     for user, _ in users_and_today:
         pending_old_log = old_logs_by_user.get(user.telegram_chat_id)
@@ -397,35 +419,52 @@ def run_tick(
                     user.current_streak = 0
                 newly_missed += 1
 
+                old_day_key = old_log.log_date.isoformat()
                 missed_text = missed_message(
                     chat_id,
                     old_log.log_date,
                     user.cf_handle or "coder",
                 )
-                if _send_to_user(db, user, missed_text, dry_run_messages, commit=False) == "error":
+                if (
+                    _send_to_user(
+                        db,
+                        user,
+                        missed_text,
+                        dry_run_messages,
+                        commit=False,
+                        kind="missed_day",
+                        period_key=old_day_key,
+                    )
+                    == "error"
+                ):
                     errors += 1
 
                 if user.buddy_chat_id is not None:
-                    buddy_alerts_due += 1
-                    buddy_text = buddy_alert_message(
-                        user.cf_handle or "your buddy",
-                        old_log.log_date,
-                    )
-                    buddy_res = _deliver_message(
-                        user.buddy_chat_id, buddy_text, dry_run_messages
-                    )
-                    if buddy_res == "error":
-                        errors += 1
-                    if buddy_res in ("forbidden", "error") and user.is_active:
-                        warn_res = _send_to_user(
-                            db,
-                            user,
-                            "⚠️ Your buddy couldn't be reached and should press Start on the bot.",
-                            dry_run_messages,
-                            commit=False,
+                    buddy_kind = f"buddy_missed_{chat_id}"
+                    if claim_notification(user.buddy_chat_id, buddy_kind, old_day_key):
+                        buddy_alerts_due += 1
+                        buddy_text = buddy_alert_message(
+                            user.cf_handle or "your buddy",
+                            old_log.log_date,
                         )
-                        if warn_res == "error":
+                        buddy_res = _deliver_message(
+                            user.buddy_chat_id, buddy_text, dry_run_messages
+                        )
+                        if buddy_res == "error":
+                            release_notification(user.buddy_chat_id, buddy_kind, old_day_key)
                             errors += 1
+                        if buddy_res in ("forbidden", "error") and user.is_active:
+                            warn_res = _send_to_user(
+                                db,
+                                user,
+                                "⚠️ Your buddy couldn't be reached and should press Start on the bot.",
+                                dry_run_messages,
+                                commit=False,
+                                kind="buddy_warn",
+                                period_key=old_day_key,
+                            )
+                            if warn_res == "error":
+                                errors += 1
         except (CFRateLimited, CFUnavailable) as exc:
             cf_stopped = True
             cf_failure_reason = "rate limit" if isinstance(exc, CFRateLimited) else "unavailable"
@@ -441,12 +480,12 @@ def run_tick(
             errors += 1
             logger.exception("Unhandled error during rollover for chat_id=%s", chat_id)
 
-    # --- b) TODAY: poll every active user not yet COMPLETED or MISSED (oldest last_checked_at first) ---
+    # --- b) TODAY: poll every active user not yet COMPLETED, MISSED, or FROZEN (oldest first) ---
     today_candidates: list[User] = []
     for user, today_log in users_and_today:
         if not user.is_active:
             continue
-        if today_log is not None and today_log.status in ("COMPLETED", "MISSED"):
+        if should_skip_reminders(today_log):
             continue
         today_candidates.append(user)
 
@@ -505,11 +544,13 @@ def run_tick(
                 if res == "error":
                     errors += 1
             elif res in ("no_new_solves", "progress"):
-                if today_log is not None and today_log.status not in ("COMPLETED", "MISSED"):
+                if today_log is not None and not should_skip_reminders(today_log):
+                    today_key = today.isoformat()
                     goal = user.daily_target if user.daily_target > 0 else 1
                     start_minute = int(user.reminder_start_minute)
                     final_minute = int(user.final_call_minute)
-                    reminder_interval = timedelta(minutes=int(user.reminder_interval_minutes))
+                    interval_minutes = int(user.reminder_interval_minutes)
+                    reminder_interval = timedelta(minutes=interval_minutes)
 
                     if user.final_call_enabled and now_minutes >= final_minute:
                         if today_log.status != "FINAL_CALL":
@@ -528,10 +569,14 @@ def run_tick(
                                     dry_run_messages,
                                     reply_markup=build_reminder_reply_markup_dict(),
                                     commit=False,
+                                    kind="final_call",
+                                    period_key=today_key,
                                 )
                                 if send_res == "ok":
                                     today_log.status = "FINAL_CALL"
                                     final_calls_due += 1
+                                elif send_res == "duplicate":
+                                    today_log.status = "FINAL_CALL"
                                 elif send_res == "error":
                                     errors += 1
                             else:
@@ -544,6 +589,9 @@ def run_tick(
                         )
                         today_log.status = "REMINDING"
                         if due and user.reminders_enabled:
+                            slot_kind = reminder_slot_kind(
+                                now_minutes, start_minute, interval_minutes
+                            )
                             reminder_text = reminder_message(
                                 user.cf_handle or "coder",
                                 today_log.problems_solved_count,
@@ -558,6 +606,8 @@ def run_tick(
                                 dry_run_messages,
                                 reply_markup=build_reminder_reply_markup_dict(),
                                 commit=False,
+                                kind=slot_kind,
+                                period_key=today_key,
                             )
                             if send_res == "ok":
                                 today_log.last_reminded_at = current_ist

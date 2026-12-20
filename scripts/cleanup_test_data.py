@@ -13,7 +13,7 @@ from sqlalchemy import delete, or_, select
 from sqlalchemy.orm import Session
 
 from app.database import SessionLocal, init_db
-from app.models import ContestAlert, DailyLog, SolvedProblem, User
+from app.models import ContestAlert, DailyLog, NotificationSent, SolvedProblem, User
 from scripts._test_lock import test_lock
 
 THROWAWAY_MIN_ID = 999999900
@@ -72,6 +72,7 @@ def cleanup_throwaway_data(
             ContestAlert.chat_id.in_(scoped_ids),
             ContestAlert.contest_id.in_(TEST_CONTEST_IDS),
         )
+        notif_cond = NotificationSent.telegram_chat_id.in_(scoped_ids)
     else:
         solved_cond = SolvedProblem.telegram_chat_id.between(THROWAWAY_MIN_ID, THROWAWAY_MAX_ID)
         daily_cond = DailyLog.telegram_chat_id.between(THROWAWAY_MIN_ID, THROWAWAY_MAX_ID)
@@ -80,10 +81,12 @@ def cleanup_throwaway_data(
             ContestAlert.chat_id.between(THROWAWAY_MIN_ID, THROWAWAY_MAX_ID),
             ContestAlert.contest_id.in_(TEST_CONTEST_IDS),
         )
+        notif_cond = NotificationSent.telegram_chat_id.between(THROWAWAY_MIN_ID, THROWAWAY_MAX_ID)
 
     del_solved = db.execute(delete(SolvedProblem).where(solved_cond)).rowcount or 0
     del_logs = db.execute(delete(DailyLog).where(daily_cond)).rowcount or 0
     del_alerts = db.execute(delete(ContestAlert).where(alert_cond)).rowcount or 0
+    del_notifs = db.execute(delete(NotificationSent).where(notif_cond)).rowcount or 0
     del_users = db.execute(delete(User).where(user_cond)).rowcount or 0
     db.commit()
 

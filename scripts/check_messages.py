@@ -13,7 +13,7 @@ if str(PROJECT_ROOT) not in sys.path:
 from sqlalchemy import delete, select
 
 from app.database import SessionLocal, init_db
-from app.models import DailyLog, SolvedProblem, User
+from app.models import DailyLog, NotificationSent, SolvedProblem, User
 from app.tick import run_tick
 from app.timeutils import IST
 from scripts._test_lock import test_lock
@@ -40,6 +40,12 @@ def _main() -> int:
 
     with SessionLocal() as db:
         try:
+            db.execute(
+                delete(NotificationSent).where(
+                    NotificationSent.telegram_chat_id == BUDDY_CHAT_ID
+                )
+            )
+            db.commit()
             cleanup_throwaway_data(db, verbose=False)
 
             user = User(
@@ -112,7 +118,7 @@ def _main() -> int:
                     )
                     db.refresh(log1)
                     assert s["reminders_due"] == 1 and len(sent) == 1
-                    assert "0 of 1" in sent[0][1] and "2" in sent[0][1]
+                    assert "0/1" in sent[0][1] and "2" in sent[0][1]
                     assert log1.last_reminded_at is not None and log1.reminders_sent == 1
 
                     # Within 60 minutes (18:30) -> no second reminder
@@ -221,6 +227,12 @@ def _main() -> int:
                 log1.status = "PENDING"
                 user.current_streak = 2
                 db.execute(delete(DailyLog).where(DailyLog.telegram_chat_id == TEST_CHAT_ID, DailyLog.log_date == day2))
+                db.execute(
+                    delete(NotificationSent).where(
+                        NotificationSent.telegram_chat_id.in_([TEST_CHAT_ID, BUDDY_CHAT_ID]),
+                        NotificationSent.period_key == day1.isoformat(),
+                    )
+                )
                 db.commit()
 
                 def send_buddy_forbidden(chat_id, text, reply_markup=None):
@@ -401,6 +413,12 @@ def _main() -> int:
 
             print("ALL MESSAGE CHECKS PASSED")
         finally:
+            db.execute(
+                delete(NotificationSent).where(
+                    NotificationSent.telegram_chat_id == BUDDY_CHAT_ID
+                )
+            )
+            db.commit()
             cleanup_throwaway_data(db, verbose=False)
 
     return 0

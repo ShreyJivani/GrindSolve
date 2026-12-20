@@ -53,10 +53,11 @@ def test_filter_and_bot_contests() -> None:
 
     # Default /contests without user falls back to 3,4; user with contest_divs='2' filters to Div. 2
     with patch("app.bot.fetch_upcoming_contests", return_value=contests):
-        msg_default = bot._handle_contests_sync()
+        msg_default, markup_default = bot._handle_contests_screen_sync()
         assert "Codeforces Round 998 (div. 4)" in msg_default
         assert "Codeforces Round 997 (Div. 2)" not in msg_default
-        assert "https://codeforces.com/contest/998" in msg_default
+        urls = [b.url for row in markup_default.inline_keyboard for b in row if b.url]
+        assert "https://codeforces.com/contest/998" in urls
 
         msg_all = bot._handle_contests_sync(chat_id=CHAT_ACTIVE, show_all=True)
         assert "Codeforces Round 997 (Div. 2)" in msg_all

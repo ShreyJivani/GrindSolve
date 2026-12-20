@@ -11,6 +11,7 @@ from sqlalchemy.orm import Session
 
 from app.codeforces import CFRateLimited, CFUnavailable, classify_contest, fetch_upcoming_contests
 from app.models import ContestAlert, User
+from app.notifications import claim_notification, release_notification
 from app.telegram_send import send_message
 from app.timeutils import IST, now_ist as current_now_ist
 from app.user_settings import parse_contest_divs
@@ -215,9 +216,13 @@ def run_contest_alerts(
             continue
 
         msg = format_contest_message(contest, kind, now_ist=current_ist)
+        period_key = _to_ist(contest["start"]).date().isoformat()
+        notif_kind = f"contest_{contest_id}_{kind}"
 
         for user in targets:
             chat_id = user.telegram_chat_id
+            if not claim_notification(chat_id, notif_kind, period_key):
+                continue
             try:
                 res = send_message(chat_id, msg)
                 if res == "ok":
@@ -243,7 +248,10 @@ def run_contest_alerts(
                         "User chat_id=%s blocked the bot (403) during contest alert; marked is_active=False.",
                         chat_id,
                     )
+                else:
+                    release_notification(chat_id, notif_kind, period_key)
             except Exception:
+                release_notification(chat_id, notif_kind, period_key)
                 if commit:
                     db.rollback()
                 logger.exception(
