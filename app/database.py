@@ -7,7 +7,7 @@ import time
 from typing import TypeVar
 
 from dotenv import load_dotenv
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, text
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 from sqlalchemy.pool import NullPool
@@ -109,8 +109,31 @@ def get_db() -> Generator[Session, None, None]:
         db.close()
 
 
+def ensure_completion_notified_column() -> None:
+    """Safely add daily_logs.completion_notified and mark pre-today rows as notified."""
+    from app.timeutils import today_ist
+
+    today = today_ist()
+    with engine.begin() as conn:
+        conn.execute(
+            text(
+                "ALTER TABLE daily_logs "
+                "ADD COLUMN IF NOT EXISTS completion_notified BOOLEAN NOT NULL DEFAULT FALSE"
+            )
+        )
+        conn.execute(
+            text(
+                "UPDATE daily_logs "
+                "SET completion_notified = TRUE "
+                "WHERE log_date < :today AND completion_notified = FALSE"
+            ),
+            {"today": today},
+        )
+
+
 def init_db() -> None:
     """Register all ORM models and create missing database tables."""
     import app.models  # noqa: F401 - ensure models are registered on Base.metadata
 
     Base.metadata.create_all(bind=engine)
+    ensure_completion_notified_column()

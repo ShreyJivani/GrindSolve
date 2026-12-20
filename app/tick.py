@@ -11,14 +11,13 @@ from sqlalchemy.orm import Session, aliased
 
 from app.cache import cache_needs_sync, sync_problems_cache
 from app.codeforces import fetch_upcoming_contests
+from app.completion import complete_day_and_notify
 from app.contests import run_contest_alerts
 
 from app.config import ROLLOVER_HOUR_IST, ROLLOVER_MINUTE_IST
 from app.database import run_with_db_retry
 from app.messages import (
     buddy_alert_message,
-    completion_milestone_for_user,
-    done_message,
     final_call_message,
     missed_message,
     reminder_message,
@@ -153,6 +152,56 @@ def _time_left_until_midnight(current_ist: datetime) -> str:
     return f"{minutes}m"
 
 
+def _retry_missed_notifications(
+    db: Session,
+    today: date,
+    dry_run_messages: bool,
+    *,
+    allowed_chat_ids: list[int] | None = None,
+) -> tuple[int, int]:
+    """Retry today's COMPLETED daily_logs that still have completion_notified=False."""
+    stmt = (
+        select(User, DailyLog)
+        .join(DailyLog, DailyLog.telegram_chat_id == User.telegram_chat_id)
+        .where(
+            User.is_active.is_(True),
+            User.cf_handle.is_not(None),
+            DailyLog.log_date == today,
+            DailyLog.status == "COMPLETED",
+            DailyLog.completion_notified.is_(False),
+        )
+        .order_by(User.telegram_chat_id)
+    )
+    if allowed_chat_ids is not None:
+        if not allowed_chat_ids:
+            return 0, 0
+        stmt = stmt.where(User.telegram_chat_id.in_(allowed_chat_ids))
+
+    rows = db.execute(stmt).all()
+    sent_count = 0
+    error_count = 0
+    for user, log in rows:
+        try:
+            res = complete_day_and_notify(
+                db,
+                user,
+                log,
+                dry_run_messages=dry_run_messages,
+                deliver=lambda cid, txt: _deliver_message(cid, txt, dry_run_messages),
+            )
+            if res == "ok":
+                sent_count += 1
+            elif res == "error":
+                error_count += 1
+        except Exception:
+            error_count += 1
+            logger.exception(
+                "Unhandled error retrying completion notification for chat_id=%s",
+                user.telegram_chat_id,
+            )
+    return sent_count, error_count
+
+
 def run_tick(
     db: Session,
     now_ist: datetime | None = None,
@@ -161,6 +210,17 @@ def run_tick(
     """Run one stateless rollover + daily polling/reminder tick in IST with batched DB access."""
     current_ist = current_now_ist() if now_ist is None else _to_ist(now_ist)
     today = current_ist.date()
+
+    # --- 0) RETRY MISSED NOTIFICATIONS for today's COMPLETED rows ---
+    scoped_ids: list[int] | None = None
+    if _get_active_users is not _default_get_active_users:
+        scoped_ids = [
+            u.telegram_chat_id for u in _get_active_users(db) if u is not None
+        ]
+
+    retried_ok, retried_errors = _retry_missed_notifications(
+        db, today, dry_run_messages, allowed_chat_ids=scoped_ids
+    )
 
     def _load_tick_snapshot() -> tuple[
         list[tuple[User, DailyLog | None]],
@@ -236,7 +296,7 @@ def run_tick(
     final_calls_due = 0
     buddy_alerts_due = 0
     skipped_cf_errors = 0
-    errors = 0
+    errors = retried_errors
 
     # --- a) ROLLOVER: close yesterday (or earlier unclosed day) after 00:05 IST ---
     rollover_candidates: list[tuple[User, DailyLog]] = []
@@ -270,6 +330,16 @@ def run_tick(
                 # Do not penalize when Codeforces cannot be reached; retry next tick.
                 skipped_cf_errors += 1
                 if res == "error":
+                    errors += 1
+            elif res == "completed":
+                notify_res = complete_day_and_notify(
+                    db,
+                    user,
+                    old_log,
+                    dry_run_messages=dry_run_messages,
+                    deliver=lambda cid, txt: _deliver_message(cid, txt, dry_run_messages),
+                )
+                if notify_res == "error":
                     errors += 1
             elif old_log.status not in ("COMPLETED", "MISSED"):
                 with db.begin_nested():
@@ -351,31 +421,15 @@ def run_tick(
 
             if res == "completed":
                 completed_today += 1
-                solved_count = (
-                    today_log.problems_solved_count
-                    if today_log is not None
-                    else (user.daily_target if user.daily_target > 0 else 1)
+                notify_res = complete_day_and_notify(
+                    db,
+                    user,
+                    today_log,
+                    dry_run_messages=dry_run_messages,
+                    deliver=lambda cid, txt: _deliver_message(cid, txt, dry_run_messages),
                 )
-                done_text = done_message(
-                    chat_id,
-                    today,
-                    user.cf_handle or "coder",
-                    user.current_streak,
-                    solved_today=solved_count,
-                    daily_target=user.daily_target,
-                )
-                done_res = _send_to_user(db, user, done_text, dry_run_messages, commit=False)
-                if done_res == "error":
+                if notify_res == "error":
                     errors += 1
-                milestone_text = completion_milestone_for_user(
-                    user.current_streak, user.cf_handle
-                )
-                if milestone_text is not None and done_res == "ok" and user.is_active:
-                    if (
-                        _send_to_user(db, user, milestone_text, dry_run_messages, commit=False)
-                        == "error"
-                    ):
-                        errors += 1
             elif res in ("skipped", "error"):
                 skipped_cf_errors += 1
                 if res == "error":
@@ -509,6 +563,7 @@ def run_tick(
         "final_calls_due": final_calls_due,
         "buddy_alerts_due": buddy_alerts_due,
         "skipped_cf_errors": skipped_cf_errors,
+        "retried_notifications": retried_ok,
         "errors": errors,
         "cache_sync": cache_sync,
         "contest_alerts": contest_alerts,

@@ -15,6 +15,7 @@ from telegram.error import BadRequest
 from telegram.ext import ContextTypes
 
 from app.cache import known_tags, recommend_problem, top_tags
+from app.completion import complete_day_and_notify
 from app.config import PUBLIC_URL
 from app.database import SessionLocal
 from app.messages import (
@@ -310,6 +311,16 @@ def _process_callback_sync(
             goal = user.daily_target if user.daily_target > 0 else 1
 
             if poll_result == "completed" or (today_log is not None and today_log.status == "COMPLETED"):
+                claimed_here = False
+                if poll_result == "completed" and today_log is not None:
+                    notify_res = complete_day_and_notify(
+                        db,
+                        user,
+                        today_log,
+                        deliver=lambda _cid, _txt: "ok",
+                        send_milestone=False,
+                    )
+                    claimed_here = notify_res == "ok"
                 done_text = done_message(
                     chat_id,
                     today,
@@ -321,7 +332,7 @@ def _process_callback_sync(
                 _, markup = build_action_result(done_text, back_callback="m:home", back_label="⬅ Menu", is_html=True)
                 ms = (
                     completion_milestone_for_user(user.current_streak, user.cf_handle)
-                    if poll_result == "completed"
+                    if claimed_here
                     else None
                 )
                 return CallbackOutcome(

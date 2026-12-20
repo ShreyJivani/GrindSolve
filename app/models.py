@@ -129,6 +129,9 @@ class DailyLog(Base):
     last_reminded_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True, default=None
     )
+    completion_notified: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default="false"
+    )
 
     user: Mapped["User"] = relationship(back_populates="daily_logs")
 

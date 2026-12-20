@@ -20,7 +20,12 @@ from telegram import BotCommand, MenuButtonCommands, Update
 from app.admin import api_router as admin_api_router, page_router as admin_page_router
 from app.bot import build_application
 from app.config import PUBLIC_URL, TICK_SECRET, WEBHOOK_SECRET, settings  # noqa: F401
-from app.database import SessionLocal, init_db, run_with_db_retry  # noqa: F401
+from app.database import (
+    SessionLocal,
+    ensure_completion_notified_column,
+    init_db,
+    run_with_db_retry,
+)  # noqa: F401
 from app.stats import get_stats
 from app.tick import run_tick
 from app.timeutils import IST, now_ist as current_now_ist
@@ -56,7 +61,15 @@ STATIC_DIR = BASE_DIR / "static"
 
 @asynccontextmanager
 async def lifespan(fastapi_app: FastAPI) -> AsyncIterator[None]:
-    """Initialize Telegram Application and optional webhook without waking the database."""
+    """Initialize Telegram Application, run safe idempotent migrations, and optional webhook."""
+    try:
+        await asyncio.to_thread(ensure_completion_notified_column)
+    except Exception as exc:
+        logger.warning(
+            "Startup migration ensure_completion_notified_column failed (%s)",
+            type(exc).__name__,
+        )
+
     tg_app = build_application(force_ipv4=False)
     fastapi_app.state.tg_app = tg_app
 

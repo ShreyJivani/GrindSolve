@@ -27,6 +27,7 @@ from app.callbacks import (
     handle_callback,
 )
 from app.codeforces import classify_contest, fetch_upcoming_contests, verify_handle
+from app.completion import complete_day_and_notify
 from app.config import PUBLIC_URL, settings
 from app.contests import format_duration
 from app.database import SessionLocal
@@ -258,6 +259,16 @@ def _handle_streak_with_milestone_sync(chat_id: int) -> tuple[str, str | None]:
             for offset in range(7)
         ]
         today_status, solved_today = by_day.get(today, ("PENDING", 0))
+
+        if poll_result == "completed":
+            today_log = db.scalar(
+                select(DailyLog).where(
+                    DailyLog.telegram_chat_id == chat_id,
+                    DailyLog.log_date == today,
+                )
+            )
+            if today_log is not None:
+                complete_day_and_notify(db, user, today_log, send_milestone=False)
 
         warning = (
             "Codeforces couldn't be checked right now; numbers may be slightly behind."
@@ -618,6 +629,15 @@ def _handle_syncstreak_sync(chat_id: int) -> str:
 
         poll_result = poll_user(db, user)
         db.refresh(user)
+        if poll_result == "completed":
+            today_log = db.scalar(
+                select(DailyLog).where(
+                    DailyLog.telegram_chat_id == chat_id,
+                    DailyLog.log_date == today_ist(),
+                )
+            )
+            if today_log is not None:
+                complete_day_and_notify(db, user, today_log)
         backfill = backfill_streak(db, user)
 
         reply = (
