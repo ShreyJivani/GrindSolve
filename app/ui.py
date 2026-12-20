@@ -450,6 +450,13 @@ def build_admin_status_card(status: dict[str, Any]) -> str:
     mins_label = f"{mins_since}m ago" if isinstance(mins_since, int) else "n/a"
     active_users = _safe_int(status.get("active_users"), 0)
     cf_fails = _safe_int(status.get("consecutive_cf_failures"), 0)
+    rollover_pending = _safe_int(status.get("rollover_pending_count"), 0)
+    if status.get("cf_circuit_open"):
+        cb_until = html.escape(str(status.get("cf_circuit_open_until_ist") or ""))
+        cb_mins = _safe_int(status.get("cf_circuit_minutes_left"), 0)
+        cb_line = f"<b>OPEN</b> until {cb_until} ({cb_mins}m left)"
+    else:
+        cb_line = "Closed"
     last_type = status.get("last_alert_type")
     last_at = status.get("last_alert_ist") or "None"
     alert_line = (
@@ -461,6 +468,8 @@ def build_admin_status_card(status: dict[str, Any]) -> str:
         f"Last tick: <b>{last_tick}</b> ({mins_label})\n"
         f"Active users: <b>{active_users}</b>\n"
         f"CF failures in a row: <b>{cf_fails}</b>\n"
+        f"CF circuit breaker: {cb_line}\n"
+        f"Rollover pending: <b>{rollover_pending}</b>\n"
         f"Last alert: {alert_line}"
     )
     return _card("🩺", "System Status", body)

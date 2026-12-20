@@ -9,7 +9,13 @@ from sqlalchemy import and_, exists, or_, select
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session, aliased
 
-from app.admin_alerts import record_cf_failure, record_tick_success, send_admin_alert
+from app.admin_alerts import (
+    get_cf_circuit_open_until,
+    open_cf_circuit_breaker,
+    record_cf_failure,
+    record_tick_success,
+    send_admin_alert,
+)
 from app.cache import cache_needs_sync, sync_problems_cache
 from app.codeforces import CFRateLimited, CFUnavailable, fetch_upcoming_contests
 from app.completion import complete_day_and_notify
@@ -348,8 +354,21 @@ def run_tick(
     skipped_cf_errors = 0
     errors = retried_errors
     cf_stopped = False
+    cf_rate_limited = False
+    cf_circuit_open = False
     cf_failure_reason = ""
     stopped_early = False
+    rollover_pending_left = 0
+
+    open_until = get_cf_circuit_open_until(db, current_ist)
+    if open_until is not None:
+        cf_circuit_open = True
+        cf_stopped = True
+        stopped_early = True
+        logger.warning(
+            "Codeforces circuit breaker open until %s IST; skipping CF polling (reminders still run).",
+            open_until.strftime("%H:%M"),
+        )
 
     # --- a) ROLLOVER: close yesterday (or earlier unclosed day) after 00:05 IST ---
     if (
@@ -467,7 +486,12 @@ def run_tick(
                                 errors += 1
         except (CFRateLimited, CFUnavailable) as exc:
             cf_stopped = True
-            cf_failure_reason = "rate limit" if isinstance(exc, CFRateLimited) else "unavailable"
+            if isinstance(exc, CFRateLimited):
+                cf_rate_limited = True
+                cf_failure_reason = "rate limit"
+                open_cf_circuit_breaker(db, current_ist)
+            else:
+                cf_failure_reason = "unavailable"
             stopped_early = True
             skipped_cf_errors += 1
             logger.warning(
@@ -480,6 +504,13 @@ def run_tick(
             errors += 1
             logger.exception("Unhandled error during rollover for chat_id=%s", chat_id)
 
+    # Track any yesterday/earlier logs still pending verification so quiet hours retry until 6 AM IST.
+    rollover_pending_left = sum(
+        1
+        for _, ol in rollover_candidates
+        if ol.status not in ("COMPLETED", "MISSED", "FROZEN")
+    )
+
     # --- b) TODAY: poll every active user not yet COMPLETED, MISSED, or FROZEN (oldest first) ---
     today_candidates: list[User] = []
     for user, today_log in users_and_today:
@@ -491,6 +522,95 @@ def run_tick(
 
     today_candidates.sort(key=_fair_sort_key)
     now_minutes = current_ist.hour * 60 + current_ist.minute
+
+    def _send_due_reminders(user: User, today_log: DailyLog) -> None:
+        nonlocal final_calls_due, reminders_due, errors
+        if should_skip_reminders(today_log):
+            return
+        today_key = today.isoformat()
+        goal = user.daily_target if user.daily_target > 0 else 1
+        start_minute = int(user.reminder_start_minute)
+        final_minute = int(user.final_call_minute)
+        interval_minutes = int(user.reminder_interval_minutes)
+        reminder_interval = timedelta(minutes=interval_minutes)
+
+        if user.final_call_enabled and now_minutes >= final_minute:
+            if today_log.status != "FINAL_CALL":
+                if user.reminders_enabled:
+                    final_text = final_call_message(
+                        user.cf_handle or "coder",
+                        today_log.problems_solved_count,
+                        goal,
+                        user.current_streak,
+                        current_ist,
+                    )
+                    send_res = _send_to_user(
+                        db,
+                        user,
+                        final_text,
+                        dry_run_messages,
+                        reply_markup=build_reminder_reply_markup_dict(),
+                        commit=False,
+                        kind="final_call",
+                        period_key=today_key,
+                    )
+                    if send_res == "ok":
+                        today_log.status = "FINAL_CALL"
+                        final_calls_due += 1
+                    elif send_res == "duplicate":
+                        today_log.status = "FINAL_CALL"
+                    elif send_res == "error":
+                        errors += 1
+                else:
+                    today_log.status = "FINAL_CALL"
+        elif now_minutes >= start_minute:
+            due = (
+                today_log.last_reminded_at is None
+                or (current_ist - _to_ist(today_log.last_reminded_at)) >= reminder_interval
+            )
+            today_log.status = "REMINDING"
+            if due and user.reminders_enabled:
+                slot_kind = reminder_slot_kind(now_minutes, start_minute, interval_minutes)
+                reminder_text = reminder_message(
+                    user.cf_handle or "coder",
+                    today_log.problems_solved_count,
+                    goal,
+                    user.current_streak,
+                    current_ist,
+                )
+                send_res = _send_to_user(
+                    db,
+                    user,
+                    reminder_text,
+                    dry_run_messages,
+                    reply_markup=build_reminder_reply_markup_dict(),
+                    commit=False,
+                    kind=slot_kind,
+                    period_key=today_key,
+                )
+                if send_res == "ok":
+                    today_log.last_reminded_at = current_ist
+                    today_log.reminders_sent += 1
+                    reminders_due += 1
+                elif send_res == "error":
+                    errors += 1
+        else:
+            if today_log.status != "PENDING":
+                today_log.status = "PENDING"
+
+    if cf_circuit_open:
+        # Circuit breaker open: skip ALL Codeforces polling, still remind incomplete users.
+        for user in today_candidates:
+            today_log = today_logs_by_user.get(user.telegram_chat_id)
+            if today_log is not None and not should_skip_reminders(today_log):
+                try:
+                    _send_due_reminders(user, today_log)
+                except Exception:
+                    errors += 1
+                    logger.exception(
+                        "Unhandled reminder error during circuit-breaker skip for chat_id=%s",
+                        user.telegram_chat_id,
+                    )
 
     for user in today_candidates:
         if cf_stopped:
@@ -544,83 +664,16 @@ def run_tick(
                 if res == "error":
                     errors += 1
             elif res in ("no_new_solves", "progress"):
-                if today_log is not None and not should_skip_reminders(today_log):
-                    today_key = today.isoformat()
-                    goal = user.daily_target if user.daily_target > 0 else 1
-                    start_minute = int(user.reminder_start_minute)
-                    final_minute = int(user.final_call_minute)
-                    interval_minutes = int(user.reminder_interval_minutes)
-                    reminder_interval = timedelta(minutes=interval_minutes)
-
-                    if user.final_call_enabled and now_minutes >= final_minute:
-                        if today_log.status != "FINAL_CALL":
-                            if user.reminders_enabled:
-                                final_text = final_call_message(
-                                    user.cf_handle or "coder",
-                                    today_log.problems_solved_count,
-                                    goal,
-                                    user.current_streak,
-                                    current_ist,
-                                )
-                                send_res = _send_to_user(
-                                    db,
-                                    user,
-                                    final_text,
-                                    dry_run_messages,
-                                    reply_markup=build_reminder_reply_markup_dict(),
-                                    commit=False,
-                                    kind="final_call",
-                                    period_key=today_key,
-                                )
-                                if send_res == "ok":
-                                    today_log.status = "FINAL_CALL"
-                                    final_calls_due += 1
-                                elif send_res == "duplicate":
-                                    today_log.status = "FINAL_CALL"
-                                elif send_res == "error":
-                                    errors += 1
-                            else:
-                                today_log.status = "FINAL_CALL"
-                    elif now_minutes >= start_minute:
-                        due = (
-                            today_log.last_reminded_at is None
-                            or (current_ist - _to_ist(today_log.last_reminded_at))
-                            >= reminder_interval
-                        )
-                        today_log.status = "REMINDING"
-                        if due and user.reminders_enabled:
-                            slot_kind = reminder_slot_kind(
-                                now_minutes, start_minute, interval_minutes
-                            )
-                            reminder_text = reminder_message(
-                                user.cf_handle or "coder",
-                                today_log.problems_solved_count,
-                                goal,
-                                user.current_streak,
-                                current_ist,
-                            )
-                            send_res = _send_to_user(
-                                db,
-                                user,
-                                reminder_text,
-                                dry_run_messages,
-                                reply_markup=build_reminder_reply_markup_dict(),
-                                commit=False,
-                                kind=slot_kind,
-                                period_key=today_key,
-                            )
-                            if send_res == "ok":
-                                today_log.last_reminded_at = current_ist
-                                today_log.reminders_sent += 1
-                                reminders_due += 1
-                            elif send_res == "error":
-                                errors += 1
-                    else:
-                        if today_log.status != "PENDING":
-                            today_log.status = "PENDING"
+                if today_log is not None:
+                    _send_due_reminders(user, today_log)
         except (CFRateLimited, CFUnavailable) as exc:
             cf_stopped = True
-            cf_failure_reason = "rate limit" if isinstance(exc, CFRateLimited) else "unavailable"
+            if isinstance(exc, CFRateLimited):
+                cf_rate_limited = True
+                cf_failure_reason = "rate limit"
+                open_cf_circuit_breaker(db, current_ist)
+            else:
+                cf_failure_reason = "unavailable"
             stopped_early = True
             skipped_cf_errors += 1
             logger.warning(
@@ -662,7 +715,12 @@ def run_tick(
                     )
             except (CFRateLimited, CFUnavailable) as exc:
                 cf_stopped = True
-                cf_failure_reason = "rate limit" if isinstance(exc, CFRateLimited) else "unavailable"
+                if isinstance(exc, CFRateLimited):
+                    cf_rate_limited = True
+                    cf_failure_reason = "rate limit"
+                    open_cf_circuit_breaker(db, current_ist)
+                else:
+                    cf_failure_reason = "unavailable"
                 stopped_early = True
                 logger.warning("Codeforces unavailable during contest alerts: %s", exc)
                 contest_alerts = {"checked": 0, "sent_to": 0, "skipped": "cf_busy"}
@@ -683,7 +741,7 @@ def run_tick(
     # --- f) Record operational health & trigger/recover admin alerts (never crashes tick) ---
     if not dry_run_messages:
         try:
-            if cf_stopped:
+            if cf_stopped and not cf_circuit_open:
                 record_cf_failure(db, cf_failure_reason or "unavailable", current_ist)
             elif not stopped_early:
                 record_tick_success(db, current_ist)
@@ -694,11 +752,14 @@ def run_tick(
     reminders_sent = reminders_due + final_calls_due
     logger.info(
         "Tick summary: users_checked=%s reminders_sent=%s errors=%s stopped_early=%s "
+        "circuit_open=%s rollover_pending=%s "
         "(completed=%s newly_missed=%s final_calls=%s skipped_cf=%s cache_sync=%s)",
         users_checked,
         reminders_sent,
         errors,
         stopped_early,
+        cf_circuit_open,
+        rollover_pending_left,
         completed_today,
         newly_missed,
         final_calls_due,
@@ -710,6 +771,9 @@ def run_tick(
         "ok": True,
         "checked": users_checked,
         "stopped_early": stopped_early,
+        "cf_circuit_open": cf_circuit_open,
+        "cf_rate_limited": cf_rate_limited,
+        "rollover_pending": rollover_pending_left,
         "users_polled": users_checked,
         "completed_today": completed_today,
         "newly_missed": newly_missed,

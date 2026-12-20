@@ -13,7 +13,7 @@ import time
 from typing import Any
 
 from fastapi import FastAPI, Header, HTTPException, Request
-from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, Response
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy.exc import OperationalError
 from telegram import BotCommand, MenuButtonCommands, Update
@@ -56,6 +56,7 @@ logging.getLogger("httpcore").setLevel(logging.WARNING)
 
 _tick_lock = threading.Lock()
 _active_tick_thread: threading.Thread | None = None
+_rollover_pending_flag = False
 _stats_cache_lock = threading.Lock()
 _stats_cache: dict[str, tuple[float, dict[str, Any]]] = {}
 _STATS_CACHE_TTL_SECONDS = 60.0
@@ -174,9 +175,11 @@ app.include_router(admin_page_router)
 app.include_router(admin_api_router)
 
 
-@app.get("/")
-def index() -> FileResponse:
-    """Serve the single-page PWA dashboard."""
+@app.api_route("/", methods=["GET", "HEAD"])
+def index(request: Request) -> Response:
+    """Serve the single-page PWA dashboard (empty 200 for HEAD uptime checks)."""
+    if request.method == "HEAD":
+        return Response(status_code=200, media_type="text/html")
     return FileResponse(STATIC_DIR / "index.html", media_type="text/html")
 
 
@@ -196,9 +199,11 @@ def service_worker() -> FileResponse:
     )
 
 
-@app.get("/health")
-def health() -> dict[str, str]:
-    """Liveness check endpoint."""
+@app.api_route("/health", methods=["GET", "HEAD"], response_model=None)
+def health(request: Request) -> Response | dict[str, str]:
+    """Liveness check endpoint (no DB access; empty 200 for HEAD uptime checks)."""
+    if request.method == "HEAD":
+        return Response(status_code=200)
     return {"status": "ok"}
 
 
@@ -231,8 +236,11 @@ async def webhook(
 
 def _run_tick_sync() -> dict[str, Any]:
     """Open a DB session inside the worker thread and execute one tick."""
+    global _rollover_pending_flag
     with SessionLocal() as db:
-        return run_tick(db, dry_run_messages=False)
+        result = run_tick(db, dry_run_messages=False)
+    _rollover_pending_flag = bool(result.get("rollover_pending", 0) > 0)
+    return result
 
 
 def _run_tick_worker() -> None:
@@ -275,12 +283,13 @@ def _wait_for_tick(timeout: float = 10.0) -> bool:
 
 
 def _is_tick_quiet_hours(dt: datetime) -> bool:
-    """Return True when IST time is outside 09:00-23:59 and outside 00:00-00:15."""
+    """Return True when IST time is outside 09:00-23:59, 00:00-00:15, and rollover retries (<06:00)."""
     ist_dt = dt.astimezone(IST) if dt.tzinfo is not None else dt.replace(tzinfo=IST)
     minute_of_day = ist_dt.hour * 60 + ist_dt.minute
     in_daytime = (9 * 60) <= minute_of_day <= (23 * 60 + 59)
     in_rollover_window = 0 <= minute_of_day <= 15
-    return not (in_daytime or in_rollover_window)
+    in_rollover_retry = _rollover_pending_flag and (16 <= minute_of_day <= 6 * 60)
+    return not (in_daytime or in_rollover_window or in_rollover_retry)
 
 
 @app.post("/tick", response_model=None)

@@ -1,6 +1,6 @@
 """Self-check admin Telegram alerts, 1-hour cooldowns, and operational system_state."""
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import logging
 import threading
 from typing import Any
@@ -11,18 +11,20 @@ from sqlalchemy.orm import Session
 
 import app.config as app_config
 from app.database import SessionLocal
-from app.models import SystemState, User
-from app.timeutils import IST, now_ist as current_now_ist
+from app.models import DailyLog, SystemState, User
+from app.timeutils import IST, now_ist as current_now_ist, today_ist
 
 logger = logging.getLogger(__name__)
 
 ALERT_COOLDOWN_SECONDS = 3600.0
 CF_FAILURE_THRESHOLD = 3
 TG_FAILURE_THRESHOLD = 3
+CF_CIRCUIT_BREAKER_MINUTES = 8
 
 KEY_LAST_SUCCESS_TICK = "last_successful_tick_at"
 KEY_CF_FAILURES = "consecutive_cf_failures"
 KEY_TG_FAILURES = "consecutive_tg_failures"
+KEY_CF_CIRCUIT_UNTIL = "cf_circuit_open_until"
 KEY_LAST_ALERT_TYPE = "last_alert_type"
 KEY_LAST_ALERT_AT = "last_alert_at"
 KEY_LAST_ALERT_SUMMARY = "last_alert_summary"
@@ -276,12 +278,59 @@ def send_admin_alert(
     return True
 
 
+def open_cf_circuit_breaker(
+    db: Session,
+    now_ist: datetime | None = None,
+    minutes: int = CF_CIRCUIT_BREAKER_MINUTES,
+) -> datetime:
+    """Open the Codeforces circuit breaker for `minutes` (default 8) in system_state."""
+    current_ist = _to_ist(now_ist)
+    open_until = current_ist + timedelta(minutes=max(1, int(minutes)))
+    try:
+        _set_state(db, KEY_CF_CIRCUIT_UNTIL, open_until.isoformat(), commit=True)
+    except Exception:
+        try:
+            db.rollback()
+        except Exception:
+            pass
+        logger.warning("Failed persisting cf_circuit_open_until in system_state")
+    return open_until
+
+
+def get_cf_circuit_open_until(
+    db: Session,
+    now_ist: datetime | None = None,
+) -> datetime | None:
+    """Return expiry datetime if the CF circuit breaker is currently open, else None."""
+    current_ist = _to_ist(now_ist)
+    try:
+        raw = _get_state(db, KEY_CF_CIRCUIT_UNTIL)
+    except Exception:
+        return None
+    until_dt = _parse_iso(raw)
+    if until_dt is not None and current_ist < until_dt:
+        return until_dt
+    return None
+
+
+def clear_cf_circuit_breaker(db: Session) -> None:
+    """Clear an expired/recovered Codeforces circuit breaker entry."""
+    try:
+        _set_state(db, KEY_CF_CIRCUIT_UNTIL, "", commit=True)
+    except Exception:
+        try:
+            db.rollback()
+        except Exception:
+            pass
+
+
 def record_tick_success(db: Session, now_ist: datetime | None = None) -> bool:
-    """Record last successful tick, reset CF failure counter, and send recovery if alerted."""
+    """Record last successful tick, reset CF failure counter, clear circuit breaker, recover."""
     current_ist = _to_ist(now_ist)
     try:
         _set_state(db, KEY_LAST_SUCCESS_TICK, current_ist.isoformat())
         _set_state(db, KEY_CF_FAILURES, "0")
+        _set_state(db, KEY_CF_CIRCUIT_UNTIL, "")
         db.commit()
     except Exception:
         try:
@@ -397,6 +446,7 @@ def get_system_status(db: Session, now_ist: datetime | None = None) -> dict[str,
         KEY_LAST_SUCCESS_TICK,
         KEY_CF_FAILURES,
         KEY_TG_FAILURES,
+        KEY_CF_CIRCUIT_UNTIL,
         KEY_LAST_ALERT_TYPE,
         KEY_LAST_ALERT_AT,
         KEY_LAST_ALERT_SUMMARY,
@@ -414,6 +464,30 @@ def get_system_status(db: Session, now_ist: datetime | None = None) -> dict[str,
             )
         )
         or 0
+    )
+
+    today = current_ist.date() if now_ist is not None else today_ist()
+    rollover_pending_count = (
+        db.scalar(
+            select(func.count(func.distinct(DailyLog.telegram_chat_id)))
+            .join(User, User.telegram_chat_id == DailyLog.telegram_chat_id)
+            .where(
+                User.is_active.is_(True),
+                User.cf_handle.is_not(None),
+                DailyLog.log_date < today,
+                DailyLog.status.notin_(["COMPLETED", "MISSED", "FROZEN"]),
+            )
+        )
+        or 0
+    )
+
+    circuit_raw = state.get(KEY_CF_CIRCUIT_UNTIL) or None
+    circuit_dt = _parse_iso(circuit_raw)
+    circuit_open = circuit_dt is not None and current_ist < circuit_dt
+    circuit_mins_left = (
+        max(1, int((circuit_dt - current_ist).total_seconds() // 60) + 1)
+        if circuit_open and circuit_dt is not None
+        else 0
     )
 
     last_tick_iso = state.get(KEY_LAST_SUCCESS_TICK) or None
@@ -435,6 +509,11 @@ def get_system_status(db: Session, now_ist: datetime | None = None) -> dict[str,
         "active_users": int(active_users),
         "consecutive_cf_failures": _parse_int(state.get(KEY_CF_FAILURES), 0),
         "consecutive_tg_failures": _parse_int(state.get(KEY_TG_FAILURES), 0),
+        "cf_circuit_open": circuit_open,
+        "cf_circuit_open_until": circuit_dt.isoformat() if circuit_open and circuit_dt else None,
+        "cf_circuit_open_until_ist": _format_alert_time(circuit_dt) if circuit_open and circuit_dt else None,
+        "cf_circuit_minutes_left": circuit_mins_left,
+        "rollover_pending_count": int(rollover_pending_count),
         "last_alert_type": last_alert_type,
         "last_alert_at": last_alert_at,
         "last_alert_ist": _format_status_datetime(last_alert_at) if last_alert_at else "None",

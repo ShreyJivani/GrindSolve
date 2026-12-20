@@ -11,6 +11,8 @@
   const sysLastTick = document.getElementById("sys-last-tick");
   const sysCfFailures = document.getElementById("sys-cf-failures");
   const sysLastAlert = document.getElementById("sys-last-alert");
+  const sysCircuitBreaker = document.getElementById("sys-circuit-breaker");
+  const sysRolloverPending = document.getElementById("sys-rollover-pending");
   const usersTbody = document.getElementById("users-tbody");
   const globalAlert = document.getElementById("global-alert");
   const toastEl = document.getElementById("toast");
@@ -530,10 +532,31 @@
       } else {
         sysLastAlert.textContent = "None";
       }
+
+      if (sysCircuitBreaker) {
+        const cbOpen = Boolean(s.cf_circuit_open);
+        if (cbOpen) {
+          sysCircuitBreaker.textContent =
+            "Open until " + String(s.cf_circuit_open_until_ist || "") +
+            " (" + String(s.cf_circuit_minutes_left || 0) + "m left)";
+        } else {
+          sysCircuitBreaker.textContent = "Closed";
+        }
+        sysCircuitBreaker.classList.toggle("status-warn", cbOpen);
+      }
+
+      if (sysRolloverPending) {
+        const pending = Number(s.rollover_pending_count || 0);
+        sysRolloverPending.textContent =
+          pending > 0 ? String(pending) + " user(s) pending" : "0";
+        sysRolloverPending.classList.toggle("status-warn", pending > 0);
+      }
     } catch (_) {
       sysLastTick.textContent = "Unavailable";
       sysCfFailures.textContent = "—";
       sysLastAlert.textContent = "—";
+      if (sysCircuitBreaker) sysCircuitBreaker.textContent = "—";
+      if (sysRolloverPending) sysRolloverPending.textContent = "—";
     }
   }
 
