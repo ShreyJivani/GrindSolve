@@ -15,43 +15,196 @@ from app.timeutils import IST, ist_day_window, today_ist
 logger = logging.getLogger(__name__)
 
 CF_API_BASE = "https://codeforces.com/api/"
-CF_HEADERS = {"User-Agent": "GrindSolve/1.0"}
+CF_HEADERS = {
+    "User-Agent": "GrindSolve/1.0 personal habit bot",
+    "Accept": "application/json",
+}
 CF_TIMEOUT_SECONDS = 10
 CF_MIN_INTERVAL_SECONDS = 2.1
 CF_JITTER_MAX_SECONDS = 0.5
 CF_RETRY_BACKOFFS: tuple[float, ...] = (3.0, 6.0, 12.0)
+_CF_BREAKER_CACHE_SECONDS = 30.0
+_CF_SUCCESS_PERSIST_INTERVAL_SECONDS = 300.0
 
 _rate_lock = threading.Lock()
 _last_request_ts: float | None = None
 _breaker_may_be_open = False
+_breaker_open_until_dt: datetime | None = None
+_breaker_kind: str | None = None
+_breaker_cache_checked_mono: float | None = None
+_block_diag_logged = False
+_last_success_persisted_mono: float | None = None
+
+_CHALLENGE_MARKERS: tuple[str, ...] = (
+    "just a moment",
+    "cf-chl",
+    "challenge-platform",
+    "attention required",
+    "checking your browser",
+    "enable javascript",
+    "cloudflare",
+)
+
+
+def reset_cf_tick_diagnostics() -> None:
+    """Allow one block diagnostic log line per tick."""
+    global _block_diag_logged
+    _block_diag_logged = False
+
+
+def sync_local_cf_breaker(open_until: datetime | None, kind: str | None = None) -> None:
+    """Synchronize the in-process breaker cache from system_state (called by run_tick)."""
+    global _breaker_open_until_dt, _breaker_kind, _breaker_cache_checked_mono, _breaker_may_be_open
+    _breaker_open_until_dt = open_until
+    _breaker_kind = kind if open_until is not None else None
+    _breaker_cache_checked_mono = time.monotonic()
+    if open_until is not None:
+        _breaker_may_be_open = True
+
+
+def _is_html_or_challenge(resp: Any) -> bool:
+    """Detect HTML or bot-challenge pages returned instead of Codeforces JSON."""
+    headers = getattr(resp, "headers", None) or {}
+    content_type = str(headers.get("content-type") or headers.get("Content-Type") or "").lower()
+    if "text/html" in content_type:
+        return True
+    raw_text = str(getattr(resp, "text", "") or "")
+    snippet = raw_text[:600].lstrip().lower()
+    if snippet.startswith("<!doctype html") or snippet.startswith("<html"):
+        return True
+    return any(marker in snippet for marker in _CHALLENGE_MARKERS)
+
+
+def _log_block_diagnostic_once(path: str, resp: Any) -> None:
+    """Log HTTP status, server header, and first 200 body chars at most once per tick."""
+    global _block_diag_logged
+    if _block_diag_logged:
+        return
+    _block_diag_logged = True
+    headers = getattr(resp, "headers", None) or {}
+    server = str(headers.get("server") or headers.get("Server") or "unknown")[:64]
+    raw_body = str(getattr(resp, "text", "") or "")
+    body_preview = raw_body[:200].replace("\r", " ").replace("\n", " ")
+    logger.warning(
+        "Codeforces block diagnostic on %s: status=%s server=%r body=%r",
+        path,
+        getattr(resp, "status_code", "unknown"),
+        server,
+        body_preview,
+    )
+
+
+def _check_cf_circuit_breaker(path: str) -> None:
+    """Refuse ANY Codeforces HTTP call while the circuit breaker is open."""
+    global _breaker_open_until_dt, _breaker_kind, _breaker_cache_checked_mono, _breaker_may_be_open
+    from app.timeutils import now_ist as current_now_ist
+
+    now_dt = current_now_ist()
+    now_mono = time.monotonic()
+
+    if _breaker_open_until_dt is not None:
+        if now_dt < _breaker_open_until_dt:
+            if _breaker_kind == "block":
+                raise CFBlocked(f"Codeforces breaker open (blocked) before {path}", breaker_opened=True)
+            raise CFRateLimited(f"Codeforces breaker open (rate limit) before {path}", breaker_opened=True)
+        _breaker_open_until_dt = None
+        _breaker_kind = None
+
+    if (
+        _breaker_cache_checked_mono is None
+        or (now_mono - _breaker_cache_checked_mono) >= _CF_BREAKER_CACHE_SECONDS
+    ):
+        try:
+            from app.admin_alerts import get_cf_circuit_info
+            from app.database import SessionLocal
+
+            with SessionLocal() as db:
+                info = get_cf_circuit_info(db, now_dt)
+            _breaker_cache_checked_mono = now_mono
+            _breaker_open_until_dt = info["open_until"]
+            _breaker_kind = info["kind"]
+            if info["open_until"] is not None or info["block_level"] > 0 or info["unreachable_since"] is not None:
+                _breaker_may_be_open = True
+        except Exception:
+            # Never break pure offline unit tests or crash callers on transient state lookup errors.
+            _breaker_cache_checked_mono = now_mono
+
+    if _breaker_open_until_dt is not None and now_dt < _breaker_open_until_dt:
+        if _breaker_kind == "block":
+            raise CFBlocked(f"Codeforces breaker open (blocked) before {path}", breaker_opened=True)
+        raise CFRateLimited(f"Codeforces breaker open (rate limit) before {path}", breaker_opened=True)
+
+
+def _on_cf_block(path: str, resp: Any) -> None:
+    """Open the escalating block circuit breaker (10m -> 20m -> 40m -> 60m) on CFBlocked."""
+    global _breaker_may_be_open, _breaker_open_until_dt, _breaker_kind, _breaker_cache_checked_mono
+    from app.timeutils import now_ist as current_now_ist
+
+    _log_block_diagnostic_once(path, resp)
+    _breaker_may_be_open = True
+    _breaker_kind = "block"
+    try:
+        from app.admin_alerts import open_cf_block_breaker
+        from app.database import SessionLocal
+
+        with SessionLocal() as db:
+            open_until, level, mins = open_cf_block_breaker(db, current_now_ist())
+        _breaker_open_until_dt = open_until
+        _breaker_cache_checked_mono = time.monotonic()
+        logger.warning(
+            "Codeforces block on %s (level %d); pausing CF calls for %d minutes.",
+            path,
+            level,
+            mins,
+        )
+    except Exception:
+        logger.warning("Failed opening CF block circuit breaker from %s", path)
 
 
 def _on_cf_rate_limit(path: str) -> None:
     """Open the 8-minute circuit breaker in system_state on ANY 429 or Call limit exceeded."""
-    global _breaker_may_be_open
+    global _breaker_may_be_open, _breaker_open_until_dt, _breaker_kind, _breaker_cache_checked_mono
+    from app.timeutils import now_ist as current_now_ist
+
     _breaker_may_be_open = True
+    _breaker_kind = "rate_limit"
     try:
         from app.admin_alerts import open_cf_circuit_breaker
         from app.database import SessionLocal
 
         with SessionLocal() as db:
-            open_cf_circuit_breaker(db)
+            open_until = open_cf_circuit_breaker(db, current_now_ist(), kind="rate_limit")
+        _breaker_open_until_dt = open_until
+        _breaker_cache_checked_mono = time.monotonic()
     except Exception:
         logger.warning("Failed opening CF circuit breaker from %s", path)
 
 
 def _on_cf_success() -> None:
-    """Clear the circuit breaker after a successful request (zero DB queries when closed)."""
-    global _breaker_may_be_open
-    if not _breaker_may_be_open:
+    """Clear breaker/block state and persist last success timestamp (throttled when healthy)."""
+    global _breaker_may_be_open, _breaker_open_until_dt, _breaker_kind
+    global _breaker_cache_checked_mono, _last_success_persisted_mono
+    from app.timeutils import now_ist as current_now_ist
+
+    now_mono = time.monotonic()
+    was_open = _breaker_may_be_open
+    if (
+        not was_open
+        and _last_success_persisted_mono is not None
+        and (now_mono - _last_success_persisted_mono) < _CF_SUCCESS_PERSIST_INTERVAL_SECONDS
+    ):
         return
     try:
-        from app.admin_alerts import clear_cf_circuit_breaker
+        from app.admin_alerts import record_cf_success
         from app.database import SessionLocal
 
         with SessionLocal() as db:
-            clear_cf_circuit_breaker(db)
+            record_cf_success(db, current_now_ist())
         _breaker_may_be_open = False
+        _breaker_open_until_dt = None
+        _breaker_kind = None
+        _breaker_cache_checked_mono = now_mono
+        _last_success_persisted_mono = now_mono
     except Exception:
         pass
 
@@ -59,9 +212,17 @@ def _on_cf_success() -> None:
 class CFUnavailable(Exception):
     """Raised when Codeforces times out or is unavailable after all retries."""
 
+    def __init__(self, message: str = "", *, breaker_opened: bool = False) -> None:
+        super().__init__(message)
+        self.breaker_opened = breaker_opened
+
 
 class CFRateLimited(CFUnavailable):
-    """Raised when Codeforces keeps returning rate limit ('Call limit exceeded' or HTTP 429)."""
+    """Raised when Codeforces returns rate limit ('Call limit exceeded' or HTTP 429)."""
+
+
+class CFBlocked(CFUnavailable):
+    """Raised when Codeforces returns HTTP 403/503, non-JSON, or an HTML/challenge page."""
 
 
 def _cf_get(
@@ -72,10 +233,14 @@ def _cf_get(
     """Single process-wide throttled GET against Codeforces API.
 
     Enforces >= 2.1s + (0..0.5s random jitter) between ANY two requests and a 10s hard timeout.
+    Checks the circuit breaker before every call. HTTP 403/503, non-JSON, or HTML/challenge pages
+    open the escalating block breaker (10m -> 20m -> 40m -> 60m) and raise CFBlocked immediately.
     Any HTTP 429 or 'Call limit exceeded' opens the 8-minute circuit breaker and raises
     CFRateLimited immediately (no retry storm). Timeouts retry 3s, 6s, 12s before raising.
     """
     global _last_request_ts
+
+    _check_cf_circuit_breaker(path)
 
     url = f"{CF_API_BASE}{path.lstrip('/')}"
     hard_timeout = min(float(timeout), float(CF_TIMEOUT_SECONDS))
@@ -141,26 +306,38 @@ def _cf_get(
                     path,
                 )
                 _on_cf_rate_limit(path)
-                raise CFRateLimited(f"Codeforces HTTP 429 on {path}")
+                raise CFRateLimited(f"Codeforces HTTP 429 on {path}", breaker_opened=True)
+
+            if resp.status_code in (403, 503):
+                _on_cf_block(path, resp)
+                raise CFBlocked(f"Codeforces HTTP {resp.status_code} on {path}", breaker_opened=True)
 
             if resp.status_code >= 500:
                 logger.warning("Codeforces HTTP %s on %s", resp.status_code, path)
                 return False, f"HTTP {resp.status_code}"
 
+            if _is_html_or_challenge(resp):
+                _on_cf_block(path, resp)
+                raise CFBlocked(
+                    f"Codeforces HTML/challenge page (HTTP {resp.status_code}) on {path}",
+                    breaker_opened=True,
+                )
+
             try:
                 payload = resp.json()
             except ValueError as exc:
-                logger.warning(
-                    "Codeforces invalid JSON (HTTP %s) on %s: %s",
-                    resp.status_code,
-                    path,
-                    exc,
-                )
-                return False, f"Invalid JSON (HTTP {resp.status_code})"
+                _on_cf_block(path, resp)
+                raise CFBlocked(
+                    f"Codeforces non-JSON response (HTTP {resp.status_code}) on {path}: {exc}",
+                    breaker_opened=True,
+                ) from exc
 
             if not isinstance(payload, dict):
-                logger.warning("Codeforces unexpected payload type on %s", path)
-                return False, "Unexpected payload format"
+                _on_cf_block(path, resp)
+                raise CFBlocked(
+                    f"Codeforces unexpected payload format on {path}",
+                    breaker_opened=True,
+                )
 
             status = payload.get("status")
             comment = str(payload.get("comment") or "")
@@ -171,7 +348,10 @@ def _cf_get(
                     path,
                 )
                 _on_cf_rate_limit(path)
-                raise CFRateLimited(comment or f"Codeforces rate limit on {path}")
+                raise CFRateLimited(
+                    comment or f"Codeforces rate limit on {path}",
+                    breaker_opened=True,
+                )
 
             if status != "OK":
                 logger.warning(

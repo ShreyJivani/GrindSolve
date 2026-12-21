@@ -310,12 +310,20 @@ def streak_message(
     return _card("🔥", f"{safe_handle}'s Streak", "\n".join(lines))
 
 
+CF_UNREACHABLE_NOTE = (
+    "I can't reach Codeforces right now, so I can't confirm today's solve. "
+    "If you've already solved, you're fine, I'll verify as soon as I can."
+)
+
+
 def reminder_message(
     handle: str | None,
     solved_today: int | None,
     daily_target: int | None,
     current_streak: int | None,
     now_ist: datetime | None,
+    *,
+    cf_unreachable: bool = False,
 ) -> str:
     """Friendly short reminder showing problems left and time until midnight IST."""
     safe_handle = html.escape(str(handle or "coder"))
@@ -324,6 +332,13 @@ def reminder_message(
     remaining = max(1, goal - solved)
     streak = max(0, _safe_int(current_streak, 0))
     prob_word = "problem" if remaining == 1 else "problems"
+    if cf_unreachable:
+        return _card(
+            "⏰",
+            "Daily reminder",
+            f"Hey {safe_handle}, {CF_UNREACHABLE_NOTE}\n"
+            f"{time_left_text(now_ist)} · streak: <b>{streak}-day</b>.",
+        )
     return _card(
         "⏰",
         "Daily reminder",
@@ -338,6 +353,8 @@ def final_call_message(
     daily_target: int | None,
     current_streak: int | None,
     now_ist: datetime | None,
+    *,
+    cf_unreachable: bool = False,
 ) -> str:
     """Urgent short final-call message before midnight IST."""
     safe_handle = html.escape(str(handle or "coder"))
@@ -346,6 +363,13 @@ def final_call_message(
     remaining = max(1, goal - solved)
     streak = max(0, _safe_int(current_streak, 0))
     prob_word = "problem" if remaining == 1 else "problems"
+    if cf_unreachable:
+        return _card(
+            "🚨",
+            "Final call!",
+            f"Hey {safe_handle}, {CF_UNREACHABLE_NOTE}\n"
+            f"Only <b>{time_left_text(now_ist)}</b> · streak: <b>{streak}-day</b>.",
+        )
     return _card(
         "🚨",
         "Final call!",
@@ -451,12 +475,18 @@ def build_admin_status_card(status: dict[str, Any]) -> str:
     active_users = _safe_int(status.get("active_users"), 0)
     cf_fails = _safe_int(status.get("consecutive_cf_failures"), 0)
     rollover_pending = _safe_int(status.get("rollover_pending_count"), 0)
+    unreach_ist = status.get("cf_unreachable_since_ist")
     if status.get("cf_circuit_open"):
         cb_until = html.escape(str(status.get("cf_circuit_open_until_ist") or ""))
         cb_mins = _safe_int(status.get("cf_circuit_minutes_left"), 0)
         cb_line = f"<b>OPEN</b> until {cb_until} ({cb_mins}m left)"
     else:
         cb_line = "Closed"
+    unreach_line = (
+        f"\nCodeforces unreachable since {html.escape(str(unreach_ist))}"
+        if unreach_ist
+        else ""
+    )
     last_type = status.get("last_alert_type")
     last_at = status.get("last_alert_ist") or "None"
     alert_line = (
@@ -468,7 +498,7 @@ def build_admin_status_card(status: dict[str, Any]) -> str:
         f"Last tick: <b>{last_tick}</b> ({mins_label})\n"
         f"Active users: <b>{active_users}</b>\n"
         f"CF failures in a row: <b>{cf_fails}</b>\n"
-        f"CF circuit breaker: {cb_line}\n"
+        f"CF circuit breaker: {cb_line}{unreach_line}\n"
         f"Rollover pending: <b>{rollover_pending}</b>\n"
         f"Last alert: {alert_line}"
     )

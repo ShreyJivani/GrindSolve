@@ -288,7 +288,7 @@ def _is_tick_quiet_hours(dt: datetime) -> bool:
     minute_of_day = ist_dt.hour * 60 + ist_dt.minute
     in_daytime = (9 * 60) <= minute_of_day <= (23 * 60 + 59)
     in_rollover_window = 0 <= minute_of_day <= 15
-    in_rollover_retry = _rollover_pending_flag and (16 <= minute_of_day <= 6 * 60)
+    in_rollover_retry = _rollover_pending_flag and (16 <= minute_of_day <= 6 * 60 + 15)
     return not (in_daytime or in_rollover_window or in_rollover_retry)
 
 

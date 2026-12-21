@@ -104,10 +104,14 @@ def _check_jitter_and_direct_429_breaker() -> None:
 
     cf._last_request_ts = None
     cf._breaker_may_be_open = False
+    cf._breaker_open_until_dt = None
+    cf._breaker_kind = None
+    cf._breaker_cache_checked_mono = None
     with (
         patch("app.codeforces.requests.get", return_value=_FakeResp(200, {"status": "OK", "result": []})),
         patch("app.codeforces.random.uniform", return_value=0.4) as mock_rand,
         patch("app.codeforces.time.sleep", side_effect=lambda s: sleeps.append(s)),
+        patch("app.codeforces._check_cf_circuit_breaker"),
         patch("app.codeforces._on_cf_rate_limit", side_effect=_fake_open),
         patch("app.codeforces._on_cf_success", side_effect=_fake_clear),
     ):
@@ -130,6 +134,7 @@ def _check_jitter_and_direct_429_breaker() -> None:
     with (
         patch("app.codeforces.requests.get", side_effect=_resp_429),
         patch("app.codeforces.time.sleep"),
+        patch("app.codeforces._check_cf_circuit_breaker"),
         patch("app.codeforces._on_cf_rate_limit", side_effect=_fake_open),
         patch("app.codeforces._on_cf_success", side_effect=_fake_clear),
     ):
@@ -145,6 +150,7 @@ def _check_jitter_and_direct_429_breaker() -> None:
     with (
         patch("app.codeforces.requests.get", return_value=_FakeResp(200, {"status": "OK", "result": []})),
         patch("app.codeforces.time.sleep"),
+        patch("app.codeforces._check_cf_circuit_breaker"),
         patch("app.codeforces._on_cf_rate_limit", side_effect=_fake_open),
         patch("app.codeforces._on_cf_success", side_effect=_fake_clear),
     ):

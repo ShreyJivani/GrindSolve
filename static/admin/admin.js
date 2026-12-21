@@ -535,14 +535,22 @@
 
       if (sysCircuitBreaker) {
         const cbOpen = Boolean(s.cf_circuit_open);
-        if (cbOpen) {
+        const unreachSince = s.cf_unreachable_since_ist ? String(s.cf_unreachable_since_ist) : "";
+        if (cbOpen && unreachSince) {
+          sysCircuitBreaker.textContent =
+            "Codeforces unreachable since " + unreachSince +
+            " (open until " + String(s.cf_circuit_open_until_ist || "") +
+            ", " + String(s.cf_circuit_minutes_left || 0) + "m left)";
+        } else if (cbOpen) {
           sysCircuitBreaker.textContent =
             "Open until " + String(s.cf_circuit_open_until_ist || "") +
             " (" + String(s.cf_circuit_minutes_left || 0) + "m left)";
+        } else if (unreachSince) {
+          sysCircuitBreaker.textContent = "Codeforces unreachable since " + unreachSince;
         } else {
           sysCircuitBreaker.textContent = "Closed";
         }
-        sysCircuitBreaker.classList.toggle("status-warn", cbOpen);
+        sysCircuitBreaker.classList.toggle("status-warn", cbOpen || Boolean(unreachSince));
       }
 
       if (sysRolloverPending) {

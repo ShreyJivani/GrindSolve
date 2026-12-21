@@ -9,6 +9,7 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session
 
 from app.codeforces import (
+    CFBlocked,
     CFRateLimited,
     CFUnavailable,
     fetch_all_submissions,
@@ -135,6 +136,58 @@ def _as_ist(dt: datetime) -> datetime:
     return dt.astimezone(IST)
 
 
+def _fetch_submissions_for_day(
+    handle: str,
+    target_day: date,
+    ref_day: date,
+    day_start_ts: int,
+) -> list[dict[str, Any]] | None:
+    """Fetch enough recent submissions to cover `target_day`, guarding against truncation.
+
+    For today, uses the default count=100 call. For pending past days, fetches a larger
+    window (300..1000) and returns None if the response is still truncated at/after
+    `day_start_ts` so a day is never falsely marked MISSED.
+    """
+    if target_day >= ref_day:
+        return fetch_recent_submissions(handle)
+
+    days_ago = max(1, (ref_day - target_day).days)
+    count = min(1000, max(300, 100 * (days_ago + 2)))
+    submissions = fetch_recent_submissions(handle, count=count)
+    if submissions is None:
+        return None
+
+    def _oldest_ts(rows: list[dict[str, Any]]) -> float | None:
+        timestamps = [
+            float(s["creationTimeSeconds"])
+            for s in rows
+            if isinstance(s.get("creationTimeSeconds"), (int, float))
+            and not isinstance(s.get("creationTimeSeconds"), bool)
+        ]
+        return min(timestamps) if timestamps else None
+
+    oldest = _oldest_ts(submissions)
+    if len(submissions) >= count and oldest is not None and oldest >= day_start_ts:
+        if count < 1000:
+            submissions = fetch_recent_submissions(handle, count=1000)
+            if submissions is None:
+                return None
+            oldest = _oldest_ts(submissions)
+            if len(submissions) >= 1000 and oldest is not None and oldest >= day_start_ts:
+                logger.warning(
+                    "Submission history still truncated inside pending day %s; deferring rollover check.",
+                    target_day,
+                )
+                return None
+        else:
+            logger.warning(
+                "Submission history truncated at count=1000 inside pending day %s; deferring rollover check.",
+                target_day,
+            )
+            return None
+    return submissions
+
+
 def poll_user(
     db: Session,
     user: User,
@@ -157,13 +210,15 @@ def poll_user(
     log_prepassed = daily_log is not None
 
     try:
-        target_day = day if day is not None else today_ist()
+        ref_dt = _as_ist(checked_at) if checked_at is not None else current_now_ist()
+        target_day = day if day is not None else ref_dt.date()
+        start_ts, _ = ist_day_window(target_day)
 
         if daily_log is None:
             daily_log = get_or_create_daily_log(db, user, target_day)
             if daily_log.status == "COMPLETED":
                 return "already_done"
-            submissions = fetch_recent_submissions(user.cf_handle)
+            submissions = _fetch_submissions_for_day(user.cf_handle, target_day, ref_dt.date(), start_ts)
             if submissions is None:
                 if commit:
                     db.rollback()
@@ -172,11 +227,10 @@ def poll_user(
             if daily_log.status == "COMPLETED":
                 return "already_done"
             # Fetch before adding/flushing a prepassed log so API failures leave no DB writes.
-            submissions = fetch_recent_submissions(user.cf_handle)
+            submissions = _fetch_submissions_for_day(user.cf_handle, target_day, ref_dt.date(), start_ts)
             if submissions is None:
                 return "skipped"
 
-        start_ts, _ = ist_day_window(target_day)
         day_start_dt = datetime.fromtimestamp(start_ts, tz=IST)
 
         if solved_rows is not None:
@@ -274,7 +328,7 @@ def poll_user(
                 solved_rows.append((row["problem_key"], row["solved_at"]))
 
         return outcome
-    except (CFRateLimited, CFUnavailable):
+    except (CFBlocked, CFRateLimited, CFUnavailable):
         if commit:
             db.rollback()
         raise

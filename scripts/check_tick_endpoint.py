@@ -428,8 +428,8 @@ def _check_error_isolation_logging_and_overnight_rollover() -> None:
             finally:
                 event.remove(engine, "before_cursor_execute", count_selects)
 
-            # Batched tick (breaker lookup mocked): 1 retry + 1 today + 1 old-logs + 1 solved_problems + 1 active_alerts = 5 SELECTs
-            assert select_count == 5, f"Expected 5 batched SELECTs, got {select_count}"
+            # Batched tick (breaker lookup mocked): 1 retry + 1 today + 1 old-logs + 1 solved_problems + 1 unreachable_30m + 1 active_alerts = 6 SELECTs
+            assert select_count == 6, f"Expected 6 batched SELECTs, got {select_count}"
             assert commit_count == 2, f"Expected 2 commits (tick + record_tick_success), got {commit_count}"
     finally:
         tick_logger.removeHandler(handler)

@@ -584,14 +584,14 @@ def _process_callback_sync(
 
             try:
                 poll_result = poll_user(db, user)
-            except (CFRateLimited, CFUnavailable):
+            except CFUnavailable:
                 return CallbackOutcome(
-                    alert="Codeforces is busy, try again in a minute.",
+                    alert="Codeforces is not reachable right now, I'll check automatically when it is",
                     show_alert=True,
                 )
             if poll_result in ("skipped", "error"):
                 return CallbackOutcome(
-                    alert="Codeforces could not be checked right now. Try again shortly.",
+                    alert="Codeforces is not reachable right now, I'll check automatically when it is",
                     show_alert=True,
                 )
 

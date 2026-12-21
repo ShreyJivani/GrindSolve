@@ -51,7 +51,11 @@ def _run_spacing_check(*, mock_http: bool) -> int:
     ctx = patch("app.codeforces.requests.get", side_effect=_fake_get) if mock_http else patch("builtins.id", id)
     # Only patch requests.get in mock mode.
     if mock_http:
-        with ctx:
+        with (
+            ctx,
+            patch("app.codeforces._check_cf_circuit_breaker"),
+            patch("app.codeforces._on_cf_success"),
+        ):
             for i in range(1, 6):
                 t0 = time.monotonic()
                 ok, _ = cf._cf_get("user.info", {"handles": "tourist"})
@@ -107,6 +111,7 @@ def _run_simulate_limit() -> int:
     cf._breaker_may_be_open = False
     with (
         patch("app.codeforces.requests.get", side_effect=_always_limit),
+        patch("app.codeforces._check_cf_circuit_breaker"),
         patch("app.codeforces._on_cf_rate_limit", side_effect=lambda _p: _fake_open_breaker()),
     ):
         raised = False

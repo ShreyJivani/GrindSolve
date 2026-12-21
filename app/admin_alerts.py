@@ -20,11 +20,17 @@ ALERT_COOLDOWN_SECONDS = 3600.0
 CF_FAILURE_THRESHOLD = 3
 TG_FAILURE_THRESHOLD = 3
 CF_CIRCUIT_BREAKER_MINUTES = 8
+CF_BLOCK_BACKOFF_MINUTES: tuple[int, ...] = (10, 20, 40, 60)
+CF_UNREACHABLE_REMINDER_MINUTES = 30
 
 KEY_LAST_SUCCESS_TICK = "last_successful_tick_at"
 KEY_CF_FAILURES = "consecutive_cf_failures"
 KEY_TG_FAILURES = "consecutive_tg_failures"
 KEY_CF_CIRCUIT_UNTIL = "cf_circuit_open_until"
+KEY_CF_CIRCUIT_KIND = "cf_circuit_kind"
+KEY_CF_BLOCK_LEVEL = "cf_block_level"
+KEY_CF_UNREACHABLE_SINCE = "cf_unreachable_since"
+KEY_CF_LAST_SUCCESS_AT = "cf_last_success_at"
 KEY_LAST_ALERT_TYPE = "last_alert_type"
 KEY_LAST_ALERT_AT = "last_alert_at"
 KEY_LAST_ALERT_SUMMARY = "last_alert_summary"
@@ -278,16 +284,35 @@ def send_admin_alert(
     return True
 
 
+def _format_hhmm_ist(iso_str: str | None) -> str | None:
+    """Format stored ISO timestamp as 24-hour 'HH:MM IST', or None if missing/invalid."""
+    dt = _parse_iso(iso_str)
+    if dt is None:
+        return None
+    return f"{dt.hour:02d}:{dt.minute:02d} IST"
+
+
+def _set_unreachable_since_if_empty(db: Session, current_ist: datetime) -> None:
+    existing = _parse_iso(_get_state(db, KEY_CF_UNREACHABLE_SINCE))
+    if existing is None:
+        _set_state(db, KEY_CF_UNREACHABLE_SINCE, current_ist.isoformat())
+
+
 def open_cf_circuit_breaker(
     db: Session,
     now_ist: datetime | None = None,
     minutes: int = CF_CIRCUIT_BREAKER_MINUTES,
+    *,
+    kind: str = "rate_limit",
 ) -> datetime:
-    """Open the Codeforces circuit breaker for `minutes` (default 8) in system_state."""
+    """Open the Codeforces circuit breaker for `minutes` (default 8 for 429) in system_state."""
     current_ist = _to_ist(now_ist)
     open_until = current_ist + timedelta(minutes=max(1, int(minutes)))
     try:
-        _set_state(db, KEY_CF_CIRCUIT_UNTIL, open_until.isoformat(), commit=True)
+        _set_state(db, KEY_CF_CIRCUIT_UNTIL, open_until.isoformat())
+        _set_state(db, KEY_CF_CIRCUIT_KIND, kind)
+        _set_unreachable_since_if_empty(db, current_ist)
+        db.commit()
     except Exception:
         try:
             db.rollback()
@@ -297,26 +322,133 @@ def open_cf_circuit_breaker(
     return open_until
 
 
+def open_cf_block_breaker(
+    db: Session,
+    now_ist: datetime | None = None,
+) -> tuple[datetime, int, int]:
+    """Open an escalating circuit breaker for CF blocks (10m -> 20m -> 40m -> 60m cap).
+
+    Returns (open_until, new_level, pause_minutes).
+    """
+    current_ist = _to_ist(now_ist)
+    level = 1
+    pause_minutes = CF_BLOCK_BACKOFF_MINUTES[0]
+    open_until = current_ist + timedelta(minutes=pause_minutes)
+    try:
+        prev_level = _parse_int(_get_state(db, KEY_CF_BLOCK_LEVEL), 0)
+        level = prev_level + 1
+        idx = min(level - 1, len(CF_BLOCK_BACKOFF_MINUTES) - 1)
+        pause_minutes = CF_BLOCK_BACKOFF_MINUTES[idx]
+        open_until = current_ist + timedelta(minutes=pause_minutes)
+        _set_state(db, KEY_CF_BLOCK_LEVEL, str(level))
+        _set_state(db, KEY_CF_CIRCUIT_UNTIL, open_until.isoformat())
+        _set_state(db, KEY_CF_CIRCUIT_KIND, "block")
+        _set_unreachable_since_if_empty(db, current_ist)
+        db.commit()
+    except Exception:
+        try:
+            db.rollback()
+        except Exception:
+            pass
+        logger.warning("Failed persisting escalating CF block breaker in system_state")
+    return open_until, level, pause_minutes
+
+
+def get_cf_circuit_info(
+    db: Session,
+    now_ist: datetime | None = None,
+) -> dict[str, Any]:
+    """Return open_until datetime (if currently open), kind, block level, and unreachable_since."""
+    current_ist = _to_ist(now_ist)
+    try:
+        rows = db.execute(
+            select(SystemState.key, SystemState.value).where(
+                SystemState.key.in_(
+                    [
+                        KEY_CF_CIRCUIT_UNTIL,
+                        KEY_CF_CIRCUIT_KIND,
+                        KEY_CF_BLOCK_LEVEL,
+                        KEY_CF_UNREACHABLE_SINCE,
+                        KEY_CF_LAST_SUCCESS_AT,
+                    ]
+                )
+            )
+        ).all()
+        state = {k: v for k, v in rows}
+    except Exception:
+        return {
+            "open_until": None,
+            "kind": None,
+            "block_level": 0,
+            "unreachable_since": None,
+            "last_success_at": None,
+        }
+    until_dt = _parse_iso(state.get(KEY_CF_CIRCUIT_UNTIL) or None)
+    is_open = until_dt is not None and current_ist < until_dt
+    return {
+        "open_until": until_dt if is_open else None,
+        "kind": (state.get(KEY_CF_CIRCUIT_KIND) or None) if is_open else None,
+        "block_level": _parse_int(state.get(KEY_CF_BLOCK_LEVEL), 0),
+        "unreachable_since": _parse_iso(state.get(KEY_CF_UNREACHABLE_SINCE) or None),
+        "last_success_at": _parse_iso(state.get(KEY_CF_LAST_SUCCESS_AT) or None),
+    }
+
+
 def get_cf_circuit_open_until(
     db: Session,
     now_ist: datetime | None = None,
 ) -> datetime | None:
     """Return expiry datetime if the CF circuit breaker is currently open, else None."""
+    return get_cf_circuit_info(db, now_ist)["open_until"]
+
+
+def is_cf_unreachable_30m(
+    db: Session,
+    now_ist: datetime | None = None,
+    minutes: int = CF_UNREACHABLE_REMINDER_MINUTES,
+) -> bool:
+    """Return True when Codeforces has not answered successfully for >= 30 min during an outage."""
     current_ist = _to_ist(now_ist)
+    threshold = timedelta(minutes=max(1, int(minutes)))
     try:
-        raw = _get_state(db, KEY_CF_CIRCUIT_UNTIL)
+        rows = db.execute(
+            select(SystemState.key, SystemState.value).where(
+                SystemState.key.in_(
+                    [
+                        KEY_CF_CIRCUIT_UNTIL,
+                        KEY_CF_UNREACHABLE_SINCE,
+                        KEY_CF_LAST_SUCCESS_AT,
+                        KEY_CF_FAILURES,
+                    ]
+                )
+            )
+        ).all()
+        state = {k: v for k, v in rows}
     except Exception:
-        return None
-    until_dt = _parse_iso(raw)
-    if until_dt is not None and current_ist < until_dt:
-        return until_dt
-    return None
+        return False
+
+    until_dt = _parse_iso(state.get(KEY_CF_CIRCUIT_UNTIL) or None)
+    circuit_open = until_dt is not None and current_ist < until_dt
+    unreach_dt = _parse_iso(state.get(KEY_CF_UNREACHABLE_SINCE) or None)
+    last_ok_dt = _parse_iso(state.get(KEY_CF_LAST_SUCCESS_AT) or None)
+    cf_fails = _parse_int(state.get(KEY_CF_FAILURES), 0)
+
+    if unreach_dt is not None and (current_ist - unreach_dt) >= threshold:
+        return True
+    if last_ok_dt is not None and (current_ist - last_ok_dt) >= threshold:
+        if circuit_open or unreach_dt is not None or cf_fails > 0:
+            return True
+    return False
 
 
 def clear_cf_circuit_breaker(db: Session) -> None:
     """Clear an expired/recovered Codeforces circuit breaker entry."""
     try:
-        _set_state(db, KEY_CF_CIRCUIT_UNTIL, "", commit=True)
+        _set_state(db, KEY_CF_CIRCUIT_UNTIL, "")
+        _set_state(db, KEY_CF_CIRCUIT_KIND, "")
+        _set_state(db, KEY_CF_BLOCK_LEVEL, "0")
+        _set_state(db, KEY_CF_UNREACHABLE_SINCE, "")
+        db.commit()
     except Exception:
         try:
             db.rollback()
@@ -324,13 +456,33 @@ def clear_cf_circuit_breaker(db: Session) -> None:
             pass
 
 
+def record_cf_success(db: Session, now_ist: datetime | None = None) -> None:
+    """Record a real successful Codeforces answer and reset block/breaker state."""
+    current_ist = _to_ist(now_ist)
+    try:
+        _set_state(db, KEY_CF_LAST_SUCCESS_AT, current_ist.isoformat())
+        _set_state(db, KEY_CF_CIRCUIT_UNTIL, "")
+        _set_state(db, KEY_CF_CIRCUIT_KIND, "")
+        _set_state(db, KEY_CF_BLOCK_LEVEL, "0")
+        _set_state(db, KEY_CF_UNREACHABLE_SINCE, "")
+        db.commit()
+    except Exception:
+        try:
+            db.rollback()
+        except Exception:
+            pass
+        logger.warning("Failed recording CF success state in system_state")
+
+
 def record_tick_success(db: Session, now_ist: datetime | None = None) -> bool:
-    """Record last successful tick, reset CF failure counter, clear circuit breaker, recover."""
+    """Record last successful tick, reset CF failure counter, and send recovery alert if needed.
+
+    Does NOT clear CF block level or unreachable_since (only a real CF answer does that).
+    """
     current_ist = _to_ist(now_ist)
     try:
         _set_state(db, KEY_LAST_SUCCESS_TICK, current_ist.isoformat())
         _set_state(db, KEY_CF_FAILURES, "0")
-        _set_state(db, KEY_CF_CIRCUIT_UNTIL, "")
         db.commit()
     except Exception:
         try:
@@ -447,6 +599,10 @@ def get_system_status(db: Session, now_ist: datetime | None = None) -> dict[str,
         KEY_CF_FAILURES,
         KEY_TG_FAILURES,
         KEY_CF_CIRCUIT_UNTIL,
+        KEY_CF_CIRCUIT_KIND,
+        KEY_CF_BLOCK_LEVEL,
+        KEY_CF_UNREACHABLE_SINCE,
+        KEY_CF_LAST_SUCCESS_AT,
         KEY_LAST_ALERT_TYPE,
         KEY_LAST_ALERT_AT,
         KEY_LAST_ALERT_SUMMARY,
@@ -489,6 +645,11 @@ def get_system_status(db: Session, now_ist: datetime | None = None) -> dict[str,
         if circuit_open and circuit_dt is not None
         else 0
     )
+    circuit_kind = (state.get(KEY_CF_CIRCUIT_KIND) or None) if circuit_open else None
+    block_level = _parse_int(state.get(KEY_CF_BLOCK_LEVEL), 0)
+    unreach_iso = state.get(KEY_CF_UNREACHABLE_SINCE) or None
+    unreach_ist = _format_hhmm_ist(unreach_iso)
+    last_cf_ok_iso = state.get(KEY_CF_LAST_SUCCESS_AT) or None
 
     last_tick_iso = state.get(KEY_LAST_SUCCESS_TICK) or None
     last_tick_dt = _parse_iso(last_tick_iso)
@@ -510,9 +671,14 @@ def get_system_status(db: Session, now_ist: datetime | None = None) -> dict[str,
         "consecutive_cf_failures": _parse_int(state.get(KEY_CF_FAILURES), 0),
         "consecutive_tg_failures": _parse_int(state.get(KEY_TG_FAILURES), 0),
         "cf_circuit_open": circuit_open,
+        "cf_circuit_kind": circuit_kind,
+        "cf_block_level": block_level,
         "cf_circuit_open_until": circuit_dt.isoformat() if circuit_open and circuit_dt else None,
         "cf_circuit_open_until_ist": _format_alert_time(circuit_dt) if circuit_open and circuit_dt else None,
         "cf_circuit_minutes_left": circuit_mins_left,
+        "cf_unreachable_since": unreach_iso,
+        "cf_unreachable_since_ist": unreach_ist,
+        "cf_last_success_at": last_cf_ok_iso,
         "rollover_pending_count": int(rollover_pending_count),
         "last_alert_type": last_alert_type,
         "last_alert_at": last_alert_at,

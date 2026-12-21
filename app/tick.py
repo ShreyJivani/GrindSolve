@@ -10,14 +10,24 @@ from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session, aliased
 
 from app.admin_alerts import (
+    get_cf_circuit_info,
     get_cf_circuit_open_until,
+    is_cf_unreachable_30m,
+    open_cf_block_breaker,
     open_cf_circuit_breaker,
     record_cf_failure,
     record_tick_success,
     send_admin_alert,
 )
 from app.cache import cache_needs_sync, sync_problems_cache
-from app.codeforces import CFRateLimited, CFUnavailable, fetch_upcoming_contests
+from app.codeforces import (
+    CFBlocked,
+    CFRateLimited,
+    CFUnavailable,
+    fetch_upcoming_contests,
+    reset_cf_tick_diagnostics,
+    sync_local_cf_breaker,
+)
 from app.completion import complete_day_and_notify
 from app.contests import run_contest_alerts
 
@@ -307,6 +317,7 @@ def run_tick(
     current_ist = current_now_ist() if now_ist is None else _to_ist(now_ist)
     today = current_ist.date()
     tick_started = time_mod.monotonic()
+    reset_cf_tick_diagnostics()
 
     def _budget_exhausted() -> bool:
         return (time_mod.monotonic() - tick_started) >= TICK_SOFT_STOP_SECONDS
@@ -410,23 +421,57 @@ def run_tick(
     final_calls_due = 0
     buddy_alerts_due = 0
     skipped_cf_errors = 0
+    cf_attempts = 0
+    cf_verifications_ok = 0
     errors = retried_errors
     cf_stopped = False
+    cf_blocked = False
     cf_rate_limited = False
     cf_circuit_open = False
+    cf_breaker_opened_this_tick = False
     cf_failure_reason = ""
     stopped_early = False
     rollover_pending_left = 0
 
     open_until = get_cf_circuit_open_until(db, current_ist)
     if open_until is not None:
+        cb_info = get_cf_circuit_info(db, current_ist)
+        sync_local_cf_breaker(open_until, cb_info.get("kind"))
         cf_circuit_open = True
         cf_stopped = True
         stopped_early = True
+        if cb_info.get("kind") == "block":
+            cf_blocked = True
+            cf_failure_reason = "blocked"
+        else:
+            cf_failure_reason = "rate limit"
         logger.warning(
             "Codeforces circuit breaker open until %s IST; skipping CF polling (reminders still run).",
             open_until.strftime("%H:%M"),
         )
+    else:
+        sync_local_cf_breaker(None, None)
+
+    def _handle_cf_exc(exc: CFUnavailable) -> None:
+        nonlocal cf_stopped, cf_blocked, cf_rate_limited, cf_breaker_opened_this_tick
+        nonlocal cf_failure_reason, stopped_early, skipped_cf_errors
+        cf_stopped = True
+        stopped_early = True
+        skipped_cf_errors += 1
+        if isinstance(exc, CFBlocked):
+            cf_blocked = True
+            cf_breaker_opened_this_tick = True
+            cf_failure_reason = "blocked"
+            if not getattr(exc, "breaker_opened", False):
+                open_cf_block_breaker(db, current_ist)
+        elif isinstance(exc, CFRateLimited):
+            cf_rate_limited = True
+            cf_breaker_opened_this_tick = True
+            cf_failure_reason = "rate limit"
+            if not getattr(exc, "breaker_opened", False):
+                open_cf_circuit_breaker(db, current_ist, kind="rate_limit")
+        else:
+            cf_failure_reason = "unavailable"
 
     # --- a) ROLLOVER: close yesterday (or earlier unclosed day) after 00:05 IST ---
     if (
@@ -468,6 +513,7 @@ def run_tick(
 
         chat_id = user.telegram_chat_id
         try:
+            cf_attempts += 1
             res = poll_user(
                 db,
                 user,
@@ -478,6 +524,8 @@ def run_tick(
                 checked_at=current_ist,
             )
             polled_chat_ids.add(chat_id)
+            if res in ("completed", "progress", "no_new_solves", "already_done"):
+                cf_verifications_ok += 1
 
             if res in ("skipped", "error"):
                 # Do not penalize when Codeforces cannot be reached; retry next tick.
@@ -546,16 +594,8 @@ def run_tick(
                             )
                             if warn_res == "error":
                                 errors += 1
-        except (CFRateLimited, CFUnavailable) as exc:
-            cf_stopped = True
-            if isinstance(exc, CFRateLimited):
-                cf_rate_limited = True
-                cf_failure_reason = "rate limit"
-                open_cf_circuit_breaker(db, current_ist)
-            else:
-                cf_failure_reason = "unavailable"
-            stopped_early = True
-            skipped_cf_errors += 1
+        except (CFBlocked, CFRateLimited, CFUnavailable) as exc:
+            _handle_cf_exc(exc)
             logger.warning(
                 "Codeforces unavailable (%s); stopping polling for this tick after %d user(s).",
                 exc,
@@ -572,6 +612,17 @@ def run_tick(
         for _, ol in rollover_candidates
         if ol.status not in ("COMPLETED", "MISSED", "FROZEN")
     )
+    if rollover_pending_left > 0 and current_ist.hour >= 6 and not dry_run_messages:
+        try:
+            send_admin_alert(
+                "rollover_unverified",
+                f"{rollover_pending_left} user day(s) are still unverified after 6 AM IST "
+                "because Codeforces could not be reached. No streaks were reset.",
+                db=db,
+                now_ist=current_ist,
+            )
+        except Exception:
+            logger.warning("Failed sending rollover_unverified admin alert")
 
     # --- b) TODAY: poll every active user not yet COMPLETED, MISSED, or FROZEN (oldest first) ---
     today_candidates: list[User] = []
@@ -584,6 +635,13 @@ def run_tick(
 
     today_candidates.sort(key=_fair_sort_key)
     now_minutes = current_ist.hour * 60 + current_ist.minute
+    _cf_unreach_memo: bool | None = None
+
+    def _cf_unreachable_for_reminders() -> bool:
+        nonlocal _cf_unreach_memo
+        if _cf_unreach_memo is None:
+            _cf_unreach_memo = is_cf_unreachable_30m(db, current_ist)
+        return _cf_unreach_memo
 
     def _send_due_reminders(user: User, today_log: DailyLog) -> None:
         nonlocal final_calls_due, reminders_due, errors
@@ -605,6 +663,7 @@ def run_tick(
                         goal,
                         user.current_streak,
                         current_ist,
+                        cf_unreachable=_cf_unreachable_for_reminders(),
                     )
                     send_res = _send_to_user(
                         db,
@@ -639,6 +698,7 @@ def run_tick(
                     goal,
                     user.current_streak,
                     current_ist,
+                    cf_unreachable=_cf_unreachable_for_reminders(),
                 )
                 send_res = _send_to_user(
                     db,
@@ -715,6 +775,7 @@ def run_tick(
                     reminders_sent=0,
                 )
 
+            cf_attempts += 1
             res = poll_user(
                 db,
                 user,
@@ -725,6 +786,8 @@ def run_tick(
                 checked_at=current_ist,
             )
             polled_chat_ids.add(chat_id)
+            if res in ("completed", "progress", "no_new_solves", "already_done"):
+                cf_verifications_ok += 1
             if res not in ("skipped", "error", "inactive"):
                 today_logs_by_user[chat_id] = today_log
 
@@ -746,16 +809,8 @@ def run_tick(
             elif res in ("no_new_solves", "progress"):
                 if today_log is not None:
                     _send_due_reminders(user, today_log)
-        except (CFRateLimited, CFUnavailable) as exc:
-            cf_stopped = True
-            if isinstance(exc, CFRateLimited):
-                cf_rate_limited = True
-                cf_failure_reason = "rate limit"
-                open_cf_circuit_breaker(db, current_ist)
-            else:
-                cf_failure_reason = "unavailable"
-            stopped_early = True
-            skipped_cf_errors += 1
+        except (CFBlocked, CFRateLimited, CFUnavailable) as exc:
+            _handle_cf_exc(exc)
             logger.warning(
                 "Codeforces unavailable (%s); stopping polling for this tick after %d user(s).",
                 exc,
@@ -793,15 +848,8 @@ def run_tick(
                     contest_alerts = run_contest_alerts(
                         db, current_ist, contests=upcoming, commit=False
                     )
-            except (CFRateLimited, CFUnavailable) as exc:
-                cf_stopped = True
-                if isinstance(exc, CFRateLimited):
-                    cf_rate_limited = True
-                    cf_failure_reason = "rate limit"
-                    open_cf_circuit_breaker(db, current_ist)
-                else:
-                    cf_failure_reason = "unavailable"
-                stopped_early = True
+            except (CFBlocked, CFRateLimited, CFUnavailable) as exc:
+                _handle_cf_exc(exc)
                 logger.warning("Codeforces unavailable during contest alerts: %s", exc)
                 contest_alerts = {"checked": 0, "sent_to": 0, "skipped": "cf_busy"}
             except Exception:
@@ -819,11 +867,16 @@ def run_tick(
             logger.exception("Failed committing final tick transaction")
 
     # --- f) Record operational health & trigger/recover admin alerts (never crashes tick) ---
+    cf_tick_failed = (
+        cf_breaker_opened_this_tick
+        or cf_circuit_open
+        or (cf_attempts >= 1 and cf_verifications_ok == 0)
+    )
     if not dry_run_messages:
         try:
-            if cf_stopped and not cf_circuit_open:
+            if cf_tick_failed:
                 record_cf_failure(db, cf_failure_reason or "unavailable", current_ist)
-            elif not stopped_early:
+            else:
                 record_tick_success(db, current_ist)
         except Exception:
             logger.warning("Admin alert/status update failed at end of tick")
@@ -832,18 +885,20 @@ def run_tick(
     reminders_sent = reminders_due + final_calls_due
     logger.info(
         "Tick summary: users_checked=%s reminders_sent=%s errors=%s stopped_early=%s "
-        "circuit_open=%s rollover_pending=%s "
-        "(completed=%s newly_missed=%s final_calls=%s skipped_cf=%s cache_sync=%s)",
+        "circuit_open=%s blocked=%s rollover_pending=%s "
+        "(completed=%s newly_missed=%s final_calls=%s skipped_cf=%s cf_ok=%s cache_sync=%s)",
         users_checked,
         reminders_sent,
         errors,
         stopped_early,
         cf_circuit_open,
+        cf_blocked,
         rollover_pending_left,
         completed_today,
         newly_missed,
         final_calls_due,
         skipped_cf_errors,
+        cf_verifications_ok,
         cache_sync,
     )
 
@@ -852,7 +907,10 @@ def run_tick(
         "checked": users_checked,
         "stopped_early": stopped_early,
         "cf_circuit_open": cf_circuit_open,
+        "cf_blocked": cf_blocked,
         "cf_rate_limited": cf_rate_limited,
+        "cf_attempts": cf_attempts,
+        "cf_verifications_ok": cf_verifications_ok,
         "rollover_pending": rollover_pending_left,
         "users_polled": users_checked,
         "completed_today": completed_today,
