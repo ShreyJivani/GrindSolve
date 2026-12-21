@@ -14,7 +14,7 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from fastapi.testclient import TestClient
-from sqlalchemy import event, select
+from sqlalchemy import delete, event, select
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.pool import NullPool
 
@@ -27,7 +27,7 @@ from app.database import (
     run_with_db_retry,
 )
 import app.main as main_mod
-from app.models import DailyLog, User
+from app.models import DailyLog, SystemState, User
 from app.tick import _fetch_active_users_with_today_log, run_tick
 from app.timeutils import IST
 from scripts._test_lock import test_lock
@@ -66,6 +66,7 @@ def _check_http_tick_background_and_lock() -> None:
         with (
             patch("app.main.init_db") as spy_init_db,
             patch("app.main.build_application", return_value=fake_tg_app),
+            patch("app.main.send_admin_alert", return_value=False),
             patch("app.main.TICK_SECRET", "cron_test_secret_123"),
         ):
             with TestClient(main_mod.app) as client:
@@ -279,6 +280,7 @@ def _check_error_isolation_logging_and_overnight_rollover() -> None:
 
             with (
                 patch("app.tick._get_active_users", side_effect=pair_12),
+                patch("app.tick.get_cf_circuit_open_until", return_value=None),
                 patch("app.tick.poll_user", side_effect=poll_one_crashes),
                 patch("app.poller.fetch_recent_submissions", return_value=[]),
                 patch("app.tick.cache_needs_sync", return_value=False),
@@ -314,6 +316,7 @@ def _check_error_isolation_logging_and_overnight_rollover() -> None:
             sleep_calls.clear()
             with (
                 patch("app.tick._get_active_users", side_effect=pair_34),
+                patch("app.tick.get_cf_circuit_open_until", return_value=None),
                 patch("app.poller.fetch_recent_submissions", return_value=None),
                 patch("app.tick.cache_needs_sync", return_value=False),
                 patch("app.tick.fetch_upcoming_contests", return_value=[]),
@@ -354,6 +357,7 @@ def _check_error_isolation_logging_and_overnight_rollover() -> None:
 
             with (
                 patch("app.tick._get_active_users", side_effect=pair_34),
+                patch("app.tick.get_cf_circuit_open_until", return_value=None),
                 patch("app.poller.fetch_recent_submissions", side_effect=cf_for_overnight),
                 patch("app.tick.cache_needs_sync", return_value=False),
                 patch("app.tick.fetch_upcoming_contests", return_value=[]),
@@ -409,6 +413,7 @@ def _check_error_isolation_logging_and_overnight_rollover() -> None:
             try:
                 with (
                     patch("app.tick._get_active_users", side_effect=pair_12),
+                    patch("app.tick.get_cf_circuit_open_until", return_value=None),
                     patch("app.poller.fetch_recent_submissions", return_value=[]),
                     patch("app.tick.cache_needs_sync", return_value=False),
                     patch("app.tick.fetch_upcoming_contests", return_value=[]),
@@ -423,8 +428,8 @@ def _check_error_isolation_logging_and_overnight_rollover() -> None:
             finally:
                 event.remove(engine, "before_cursor_execute", count_selects)
 
-            # Batched tick: 1 retry + 1 today + 1 old-logs + 1 solved_problems + 1 circuit_breaker + 1 active_alerts = 6 SELECTs
-            assert select_count == 6, f"Expected 6 batched SELECTs, got {select_count}"
+            # Batched tick (breaker lookup mocked): 1 retry + 1 today + 1 old-logs + 1 solved_problems + 1 active_alerts = 5 SELECTs
+            assert select_count == 5, f"Expected 5 batched SELECTs, got {select_count}"
             assert commit_count == 2, f"Expected 2 commits (tick + record_tick_success), got {commit_count}"
     finally:
         tick_logger.removeHandler(handler)
@@ -434,6 +439,7 @@ def _check_error_isolation_logging_and_overnight_rollover() -> None:
 def _main() -> int:
     init_db()
     with SessionLocal() as db:
+        state_snap = {r.key: r.value for r in db.query(SystemState).all()}
         cleanup_throwaway_data(db, chat_ids=TEST_IDS, verbose=False)
 
     try:
@@ -444,6 +450,10 @@ def _main() -> int:
         return 0
     finally:
         with SessionLocal() as db:
+            db.execute(delete(SystemState))
+            for k, v in state_snap.items():
+                db.add(SystemState(key=k, value=v))
+            db.commit()
             cleanup_throwaway_data(db, chat_ids=TEST_IDS, verbose=False)
 
 

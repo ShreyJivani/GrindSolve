@@ -47,6 +47,60 @@ logger = logging.getLogger(__name__)
 # Stop starting new Codeforces requests near the 50s tick budget so cron runs finish cleanly.
 TICK_TIME_BUDGET_SECONDS = 50.0
 TICK_SOFT_STOP_SECONDS = 45.0
+PER_USER_POLL_GAP_MINUTES = 10
+PER_USER_URGENT_GAP_MINUTES = 5
+POLL_LEAD_MINUTES = 30
+
+
+def _is_in_final_call_window(user: User, now_minutes: int) -> bool:
+    """Return True when current IST minute is at or after the user's final-call time."""
+    if not user.final_call_enabled:
+        return False
+    return now_minutes >= int(user.final_call_minute)
+
+
+def _user_gap_elapsed(
+    user: User,
+    current_ist: datetime,
+    gap_minutes: int,
+    *,
+    last_checked_at: datetime | None = None,
+    use_override: bool = False,
+) -> bool:
+    """Return True if user has never been checked or last_checked_at is >= gap_minutes ago."""
+    ts = last_checked_at if use_override else user.last_checked_at
+    if ts is None:
+        return True
+    return (current_ist - _to_ist(ts)) >= timedelta(minutes=gap_minutes)
+
+
+def _should_poll_today(
+    user: User,
+    today_log: DailyLog | None,
+    current_ist: datetime,
+    *,
+    pre_tick_last_checked: datetime | None = None,
+    use_pre_tick: bool = False,
+) -> bool:
+    """Return True only when user is due for a Codeforces check right now."""
+    if should_skip_reminders(today_log):
+        return False
+    now_minutes = current_ist.hour * 60 + current_ist.minute
+    earliest_minute = int(user.reminder_start_minute) - POLL_LEAD_MINUTES
+    if now_minutes < earliest_minute:
+        return False
+    gap_mins = (
+        PER_USER_URGENT_GAP_MINUTES
+        if _is_in_final_call_window(user, now_minutes)
+        else PER_USER_POLL_GAP_MINUTES
+    )
+    return _user_gap_elapsed(
+        user,
+        current_ist,
+        gap_mins,
+        last_checked_at=pre_tick_last_checked,
+        use_override=use_pre_tick,
+    )
 
 
 def _fair_sort_key(user: User) -> tuple[int, float, int]:
@@ -344,6 +398,10 @@ def run_tick(
     today_logs_by_user: dict[int, DailyLog] = {
         u.telegram_chat_id: tlog for u, tlog in users_and_today if tlog is not None
     }
+    # Snapshot last_checked_at before rollover so closing yesterday does not block today's check.
+    pre_tick_last_checked: dict[int, datetime | None] = {
+        u.telegram_chat_id: u.last_checked_at for u, _ in users_and_today
+    }
 
     polled_chat_ids: set[int] = set()
     completed_today = 0
@@ -405,6 +463,9 @@ def run_tick(
             )
             break
 
+        if not _user_gap_elapsed(user, current_ist, PER_USER_URGENT_GAP_MINUTES):
+            continue
+
         chat_id = user.telegram_chat_id
         try:
             res = poll_user(
@@ -414,6 +475,7 @@ def run_tick(
                 commit=False,
                 daily_log=old_log,
                 solved_rows=solved_by_user.setdefault(chat_id, []),
+                checked_at=current_ist,
             )
             polled_chat_ids.add(chat_id)
 
@@ -625,8 +687,25 @@ def run_tick(
             break
 
         chat_id = user.telegram_chat_id
+        existing_log = today_logs_by_user.get(chat_id)
+        if not _should_poll_today(
+            user,
+            existing_log,
+            current_ist,
+            pre_tick_last_checked=pre_tick_last_checked.get(chat_id),
+            use_pre_tick=True,
+        ):
+            # Not due for a CF check yet (before start-30m or within 10m/5m per-user gap).
+            if existing_log is not None:
+                try:
+                    _send_due_reminders(user, existing_log)
+                except Exception:
+                    errors += 1
+                    logger.exception("Unhandled reminder error for chat_id=%s", chat_id)
+            continue
+
         try:
-            today_log = today_logs_by_user.get(chat_id)
+            today_log = existing_log
             if today_log is None:
                 today_log = DailyLog(
                     telegram_chat_id=chat_id,
@@ -643,6 +722,7 @@ def run_tick(
                 commit=False,
                 daily_log=today_log,
                 solved_rows=solved_by_user.setdefault(chat_id, []),
+                checked_at=current_ist,
             )
             polled_chat_ids.add(chat_id)
             if res not in ("skipped", "error", "inactive"):

@@ -79,6 +79,9 @@ def _main() -> int:
 
             with (
                 patch("app.tick._get_active_users", side_effect=only_test_users),
+                patch("app.tick.get_cf_circuit_open_until", return_value=None),
+                patch("app.tick.record_tick_success", return_value=False),
+                patch("app.tick.record_cf_failure", return_value=(0, False)),
                 patch("app.tick.fetch_upcoming_contests", return_value=[]),
                 patch("app.tick.cache_needs_sync", return_value=False),
             ):
@@ -226,6 +229,7 @@ def _main() -> int:
                 sent.clear()
                 log1.status = "PENDING"
                 user.current_streak = 2
+                user.last_checked_at = None
                 db.execute(delete(DailyLog).where(DailyLog.telegram_chat_id == TEST_CHAT_ID, DailyLog.log_date == day2))
                 db.execute(
                     delete(NotificationSent).where(
@@ -381,7 +385,14 @@ def _main() -> int:
                 user.reminder_interval_minutes = 60
                 db.commit()
                 log4 = _get_log(db, TEST_CHAT_ID, day4)
-                assert log4 is not None
+                if log4 is None:
+                    log4 = DailyLog(
+                        telegram_chat_id=TEST_CHAT_ID,
+                        log_date=day4,
+                        status="REMINDING",
+                        problems_solved_count=0,
+                    )
+                    db.add(log4)
                 log4.last_reminded_at = datetime(2026, 12, 13, 21, 0, tzinfo=IST)
                 db.commit()
                 with (

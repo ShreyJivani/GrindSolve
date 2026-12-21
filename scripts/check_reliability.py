@@ -76,10 +76,88 @@ def _check_quiet_hours_rollover_retry() -> None:
     print("  Rollover retry window (00:16-06:00 IST) OK")
 
 
+def _check_jitter_and_direct_429_breaker() -> None:
+    """Verify random 0..0.5s jitter, immediate HTTP 429 breaker trip, and clear on success."""
+    class _FakeResp:
+        def __init__(self, status_code: int, payload: dict) -> None:
+            self.status_code = status_code
+            self._payload = payload
+
+        def json(self) -> dict:
+            return self._payload
+
+    sleeps: list[float] = []
+    opened = 0
+    cleared = 0
+
+    def _fake_open(_path: str) -> None:
+        nonlocal opened
+        cf._breaker_may_be_open = True
+        opened += 1
+
+    def _fake_clear() -> None:
+        nonlocal cleared
+        if not cf._breaker_may_be_open:
+            return
+        cf._breaker_may_be_open = False
+        cleared += 1
+
+    cf._last_request_ts = None
+    cf._breaker_may_be_open = False
+    with (
+        patch("app.codeforces.requests.get", return_value=_FakeResp(200, {"status": "OK", "result": []})),
+        patch("app.codeforces.random.uniform", return_value=0.4) as mock_rand,
+        patch("app.codeforces.time.sleep", side_effect=lambda s: sleeps.append(s)),
+        patch("app.codeforces._on_cf_rate_limit", side_effect=_fake_open),
+        patch("app.codeforces._on_cf_success", side_effect=_fake_clear),
+    ):
+        cf._cf_get("user.status", {"handle": "alice"})
+        cf._cf_get("user.status", {"handle": "bob"})
+
+    mock_rand.assert_called_with(0.0, cf.CF_JITTER_MAX_SECONDS)
+    assert len(sleeps) == 1 and sleeps[0] >= 2.45 and sleeps[0] <= 2.55, sleeps
+    assert cleared == 0
+
+    # Immediate HTTP 429 -> 1 request, opens breaker, NO retry storm
+    calls = 0
+
+    def _resp_429(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return _FakeResp(429, {})
+
+    cf._last_request_ts = None
+    with (
+        patch("app.codeforces.requests.get", side_effect=_resp_429),
+        patch("app.codeforces.time.sleep"),
+        patch("app.codeforces._on_cf_rate_limit", side_effect=_fake_open),
+        patch("app.codeforces._on_cf_success", side_effect=_fake_clear),
+    ):
+        try:
+            cf._cf_get("user.status", {"handle": "alice"})
+            raise AssertionError("Expected CFRateLimited on HTTP 429")
+        except cf.CFRateLimited:
+            pass
+    assert calls == 1, f"Expected immediate stop on HTTP 429, got {calls} calls"
+    assert opened == 1
+
+    # Next successful CF request clears the breaker flag
+    with (
+        patch("app.codeforces.requests.get", return_value=_FakeResp(200, {"status": "OK", "result": []})),
+        patch("app.codeforces.time.sleep"),
+        patch("app.codeforces._on_cf_rate_limit", side_effect=_fake_open),
+        patch("app.codeforces._on_cf_success", side_effect=_fake_clear),
+    ):
+        ok, _ = cf._cf_get("user.status", {"handle": "alice"})
+    assert ok is True and cleared == 1 and cf._breaker_may_be_open is False
+    print("  Jitter (2.1s + 0..0.5s), immediate HTTP 429 trip, and success clear OK")
+
+
 def _main() -> int:
     init_db()
     _check_head_routes()
     _check_quiet_hours_rollover_retry()
+    _check_jitter_and_direct_429_breaker()
 
     with SessionLocal() as db:
         snap = _snapshot_state(db)
@@ -207,6 +285,74 @@ def _main() -> int:
             assert old_log.status == "MISSED"
             assert u_after is not None and u_after.current_streak == 0
             print("  Rollover retry resolves MISSED once CF answers OK")
+
+            # 6. Polling gates: start - 30m lead, 10m normal gap, 5m final-call & rollover gap, FROZEN skipped
+            u_gate = db.get(User, TEST_CHAT_ID)
+            assert u_gate is not None
+            u_gate.last_checked_at = None
+            u_gate.reminder_start_minute = 1080  # 18:00
+            u_gate.final_call_minute = 1320      # 22:00
+            u_gate.final_call_enabled = True
+            u_gate.current_streak = 3
+            db.commit()
+
+            with (
+                patch("app.tick._get_active_users", side_effect=only_test),
+                patch("app.tick.cache_needs_sync", return_value=False),
+                patch("app.tick.fetch_upcoming_contests", return_value=[]),
+                patch("app.tick._deliver_message", return_value="ok"),
+            ):
+                # 17:29 IST (< 18:00 - 30m) -> NOT polled
+                with patch("app.poller.fetch_recent_submissions", side_effect=AssertionError("Too early to poll")):
+                    sg1 = run_tick(db, now_ist=datetime(2026, 12, 22, 17, 29, tzinfo=IST), dry_run_messages=False)
+                assert sg1["checked"] == 0
+
+                # 17:30 IST (== 18:00 - 30m) -> polled!
+                with patch("app.poller.fetch_recent_submissions", return_value=[]):
+                    sg2 = run_tick(db, now_ist=datetime(2026, 12, 22, 17, 30, tzinfo=IST), dry_run_messages=False)
+                assert sg2["checked"] == 1
+
+                # 17:39 IST (9m < 10m normal gap) -> NOT polled
+                with patch("app.poller.fetch_recent_submissions", side_effect=AssertionError("10m gap not elapsed")):
+                    sg3 = run_tick(db, now_ist=datetime(2026, 12, 22, 17, 39, tzinfo=IST), dry_run_messages=False)
+                assert sg3["checked"] == 0
+
+                # 17:40 IST (10m elapsed) -> polled!
+                with patch("app.poller.fetch_recent_submissions", return_value=[]):
+                    sg4 = run_tick(db, now_ist=datetime(2026, 12, 22, 17, 40, tzinfo=IST), dry_run_messages=False)
+                assert sg4["checked"] == 1
+
+                # 22:00 IST (final call) -> polled! 22:04 -> skipped (< 5m). 22:05 -> polled!
+                with patch("app.poller.fetch_recent_submissions", return_value=[]):
+                    sf1 = run_tick(db, now_ist=datetime(2026, 12, 22, 22, 0, tzinfo=IST), dry_run_messages=False)
+                assert sf1["checked"] == 1
+                with patch("app.poller.fetch_recent_submissions", side_effect=AssertionError("5m final gap not elapsed")):
+                    sf2 = run_tick(db, now_ist=datetime(2026, 12, 22, 22, 4, tzinfo=IST), dry_run_messages=False)
+                assert sf2["checked"] == 0
+                with patch("app.poller.fetch_recent_submissions", return_value=[]):
+                    sf3 = run_tick(db, now_ist=datetime(2026, 12, 22, 22, 5, tzinfo=IST), dry_run_messages=False)
+                assert sf3["checked"] == 1
+
+                # Rollover 5m gap: last_checked_at=00:05 skips 00:09, checks at 00:10
+                u_gate.last_checked_at = datetime(2026, 12, 23, 0, 5, tzinfo=IST)
+                db.commit()
+                with patch("app.poller.fetch_recent_submissions", side_effect=AssertionError("5m rollover gap not elapsed")):
+                    sr1 = run_tick(db, now_ist=datetime(2026, 12, 23, 0, 9, tzinfo=IST), dry_run_messages=False)
+                assert sr1["checked"] == 0 and sr1["rollover_pending"] == 1
+                with patch("app.poller.fetch_recent_submissions", return_value=[]):
+                    sr2 = run_tick(db, now_ist=datetime(2026, 12, 23, 0, 10, tzinfo=IST), dry_run_messages=False)
+                assert sr2["checked"] == 1 and sr2["newly_missed"] == 1
+
+                # FROZEN day is never polled
+                f_day = date(2026, 12, 23)
+                db.add(DailyLog(telegram_chat_id=TEST_CHAT_ID, log_date=f_day, status="FROZEN", problems_solved_count=0))
+                u_gate.last_checked_at = None
+                db.commit()
+                with patch("app.poller.fetch_recent_submissions", side_effect=AssertionError("FROZEN user must not be polled")):
+                    sfz = run_tick(db, now_ist=datetime(2026, 12, 23, 19, 0, tzinfo=IST), dry_run_messages=False)
+                assert sfz["checked"] == 0
+
+            print("  Polling gates (start-30m, 10m normal, 5m final/rollover, FROZEN skip) OK")
 
             print("ALL RELIABILITY CHECKS PASSED")
         finally:

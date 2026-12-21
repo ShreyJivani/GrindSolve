@@ -143,6 +143,7 @@ def poll_user(
     commit: bool = True,
     daily_log: DailyLog | None = None,
     solved_rows: list[tuple[str, datetime]] | None = None,
+    checked_at: datetime | None = None,
 ) -> str:
     """Poll Codeforces for `day` (default today IST), update daily_log and streaks, and return status.
 
@@ -246,7 +247,9 @@ def poll_user(
                 )
 
             daily_log.problems_solved_count = solved_count
-            user.last_checked_at = current_now_ist()
+            user.last_checked_at = (
+                _as_ist(checked_at) if checked_at is not None else current_now_ist()
+            )
             if solved_count >= daily_goal:
                 # Guard ensures streak is incremented at most once per day.
                 if daily_log.status != "COMPLETED":

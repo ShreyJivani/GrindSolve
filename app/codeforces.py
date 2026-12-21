@@ -2,6 +2,7 @@
 
 from datetime import date, datetime
 import logging
+import random
 import re
 import threading
 import time
@@ -17,10 +18,42 @@ CF_API_BASE = "https://codeforces.com/api/"
 CF_HEADERS = {"User-Agent": "GrindSolve/1.0"}
 CF_TIMEOUT_SECONDS = 10
 CF_MIN_INTERVAL_SECONDS = 2.1
+CF_JITTER_MAX_SECONDS = 0.5
 CF_RETRY_BACKOFFS: tuple[float, ...] = (3.0, 6.0, 12.0)
 
 _rate_lock = threading.Lock()
 _last_request_ts: float | None = None
+_breaker_may_be_open = False
+
+
+def _on_cf_rate_limit(path: str) -> None:
+    """Open the 8-minute circuit breaker in system_state on ANY 429 or Call limit exceeded."""
+    global _breaker_may_be_open
+    _breaker_may_be_open = True
+    try:
+        from app.admin_alerts import open_cf_circuit_breaker
+        from app.database import SessionLocal
+
+        with SessionLocal() as db:
+            open_cf_circuit_breaker(db)
+    except Exception:
+        logger.warning("Failed opening CF circuit breaker from %s", path)
+
+
+def _on_cf_success() -> None:
+    """Clear the circuit breaker after a successful request (zero DB queries when closed)."""
+    global _breaker_may_be_open
+    if not _breaker_may_be_open:
+        return
+    try:
+        from app.admin_alerts import clear_cf_circuit_breaker
+        from app.database import SessionLocal
+
+        with SessionLocal() as db:
+            clear_cf_circuit_breaker(db)
+        _breaker_may_be_open = False
+    except Exception:
+        pass
 
 
 class CFUnavailable(Exception):
@@ -36,11 +69,11 @@ def _cf_get(
     params: dict[str, Any] | None = None,
     timeout: float = CF_TIMEOUT_SECONDS,
 ) -> tuple[bool, Any]:
-    """Single process-wide throttled GET against Codeforces API with 3-step backoff.
+    """Single process-wide throttled GET against Codeforces API.
 
-    Enforces >= 2.1s between ANY two Codeforces requests and a hard 10s request timeout.
-    Retries up to 3 times (3s, 6s, 12s) on 'Call limit exceeded', HTTP 429, or timeout.
-    Raises CFRateLimited / CFUnavailable once retries are exhausted.
+    Enforces >= 2.1s + (0..0.5s random jitter) between ANY two requests and a 10s hard timeout.
+    Any HTTP 429 or 'Call limit exceeded' opens the 8-minute circuit breaker and raises
+    CFRateLimited immediately (no retry storm). Timeouts retry 3s, 6s, 12s before raising.
     """
     global _last_request_ts
 
@@ -48,13 +81,14 @@ def _cf_get(
     hard_timeout = min(float(timeout), float(CF_TIMEOUT_SECONDS))
     max_attempts = len(CF_RETRY_BACKOFFS) + 1
 
-    # Hold the module lock across request + retry backoff so no concurrent thread slips through.
+    # Hold the module lock across request + jittered throttle slot so threads stay serialized.
     with _rate_lock:
         for attempt in range(max_attempts):
             if _last_request_ts is not None:
+                required_gap = CF_MIN_INTERVAL_SECONDS + random.uniform(0.0, CF_JITTER_MAX_SECONDS)
                 elapsed = time.monotonic() - _last_request_ts
-                if elapsed < CF_MIN_INTERVAL_SECONDS:
-                    time.sleep(CF_MIN_INTERVAL_SECONDS - elapsed)
+                if elapsed < required_gap:
+                    time.sleep(required_gap - elapsed)
 
             retry_exc: CFUnavailable | None = None
             retry_reason = ""
@@ -102,22 +136,11 @@ def _cf_get(
 
             assert resp is not None
             if resp.status_code == 429:
-                if attempt < len(CF_RETRY_BACKOFFS):
-                    wait_s = CF_RETRY_BACKOFFS[attempt]
-                    logger.warning(
-                        "Codeforces HTTP 429 on %s (attempt %d/%d); waiting %.0fs before retry.",
-                        path,
-                        attempt + 1,
-                        max_attempts,
-                        wait_s,
-                    )
-                    time.sleep(wait_s)
-                    continue
                 logger.warning(
-                    "Codeforces HTTP 429 on %s persisted after %d retries; giving up.",
+                    "Codeforces HTTP 429 on %s; opening 8-minute circuit breaker and stopping immediately.",
                     path,
-                    len(CF_RETRY_BACKOFFS),
                 )
+                _on_cf_rate_limit(path)
                 raise CFRateLimited(f"Codeforces HTTP 429 on {path}")
 
             if resp.status_code >= 500:
@@ -143,22 +166,11 @@ def _cf_get(
             comment = str(payload.get("comment") or "")
 
             if "limit exceeded" in comment.lower():
-                if attempt < len(CF_RETRY_BACKOFFS):
-                    wait_s = CF_RETRY_BACKOFFS[attempt]
-                    logger.warning(
-                        "Codeforces rate limit on %s (attempt %d/%d); waiting %.0fs before retry.",
-                        path,
-                        attempt + 1,
-                        max_attempts,
-                        wait_s,
-                    )
-                    time.sleep(wait_s)
-                    continue
                 logger.warning(
-                    "Codeforces rate limit on %s persisted after %d retries; giving up.",
+                    "Codeforces rate limit on %s; opening 8-minute circuit breaker and stopping immediately.",
                     path,
-                    len(CF_RETRY_BACKOFFS),
                 )
+                _on_cf_rate_limit(path)
                 raise CFRateLimited(comment or f"Codeforces rate limit on {path}")
 
             if status != "OK":
@@ -174,6 +186,7 @@ def _cf_get(
                 logger.warning("Codeforces HTTP %s on %s", resp.status_code, path)
                 return False, f"HTTP {resp.status_code}"
 
+            _on_cf_success()
             return True, payload.get("result")
 
     raise CFUnavailable(f"Codeforces unavailable on {path}")

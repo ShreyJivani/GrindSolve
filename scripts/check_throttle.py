@@ -18,9 +18,11 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+from sqlalchemy import delete
+
 import app.codeforces as cf
 from app.database import SessionLocal, init_db
-from app.models import User
+from app.models import SystemState, User
 from app.tick import run_tick
 from app.timeutils import IST
 from scripts._test_lock import test_lock
@@ -40,6 +42,7 @@ def _run_spacing_check(*, mock_http: bool) -> int:
     print(f"Running 5 calls through app.codeforces._cf_get ({'mocked HTTP' if mock_http else 'live Codeforces'})...")
     call_times: list[float] = []
     cf._last_request_ts = None
+    cf._breaker_may_be_open = False
 
     def _fake_get(url, params=None, headers=None, timeout=None):
         assert timeout is not None and timeout <= cf.CF_TIMEOUT_SECONDS, f"timeout={timeout} > 10s"
@@ -81,20 +84,11 @@ def _run_spacing_check(*, mock_http: bool) -> int:
 
 
 def _run_simulate_limit() -> int:
-    print("Simulating 'Call limit exceeded' across 3 retries (3s, 6s, 12s) and /tick stop-early...")
+    print("Simulating 'Call limit exceeded' (immediate breaker trip) and /tick stop-early...")
     logging.basicConfig(level=logging.WARNING, format="%(levelname)s [%(name)s] %(message)s")
 
-    waits: list[float] = []
     attempts = 0
-    fake_now = [100.0]
-
-    def _fake_monotonic() -> float:
-        return fake_now[0]
-
-    def _fake_sleep(seconds: float) -> None:
-        waits.append(seconds)
-        fake_now[0] += seconds
-        print(f"  [backoff] sleep({seconds:.1f}s)")
+    breaker_opened = False
 
     def _always_limit(url, params=None, headers=None, timeout=None):
         nonlocal attempts
@@ -105,21 +99,25 @@ def _run_simulate_limit() -> int:
             {"status": "FAILED", "comment": "Call limit exceeded"},
         )
 
+    def _fake_open_breaker():
+        nonlocal breaker_opened
+        breaker_opened = True
+
     cf._last_request_ts = None
+    cf._breaker_may_be_open = False
     with (
         patch("app.codeforces.requests.get", side_effect=_always_limit),
-        patch("app.codeforces.time.sleep", side_effect=_fake_sleep),
-        patch("app.codeforces.time.monotonic", side_effect=_fake_monotonic),
+        patch("app.codeforces._on_cf_rate_limit", side_effect=lambda _p: _fake_open_breaker()),
     ):
         raised = False
         try:
             cf._cf_get("user.status", {"handle": "tourist", "count": 10})
         except cf.CFRateLimited as exc:
             raised = True
-            print(f"  Raised CFRateLimited as expected: {exc}")
-        assert raised, "Expected CFRateLimited after retries exhausted"
-        assert attempts == 4, f"Expected 1 initial + 3 retries = 4 attempts, got {attempts}"
-        assert waits == [3.0, 6.0, 12.0], f"Expected waits [3.0, 6.0, 12.0], got {waits}"
+            print(f"  Raised CFRateLimited immediately (no retry storm): {exc}")
+        assert raised, "Expected CFRateLimited immediately on Call limit exceeded"
+        assert attempts == 1, f"Expected immediate stop on 429/limit (1 attempt), got {attempts}"
+        assert breaker_opened is True, "Expected circuit breaker to open on Call limit exceeded"
 
     # Verify /tick stops polling immediately on CFRateLimited without penalizing remaining users,
     # and orders oldest last_checked_at / NULL first.
@@ -129,6 +127,7 @@ def _run_simulate_limit() -> int:
     init_db()
     with test_lock():
         with SessionLocal() as db:
+            snap = {r.key: r.value for r in db.query(SystemState).all()}
             cleanup_throwaway_data(db, verbose=False)
             now = datetime(2026, 12, 20, 19, 0, tzinfo=IST)
             try:
@@ -175,6 +174,10 @@ def _run_simulate_limit() -> int:
                 assert db.get(User, u_old).last_checked_at == now - timedelta(hours=3)
                 assert db.get(User, u_recent).last_checked_at == now - timedelta(minutes=5)
             finally:
+                db.execute(delete(SystemState))
+                for k, v in snap.items():
+                    db.add(SystemState(key=k, value=v))
+                db.commit()
                 cleanup_throwaway_data(db, verbose=False)
 
     print("ALL SIMULATED LIMIT CHECKS PASSED")

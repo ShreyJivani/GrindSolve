@@ -60,21 +60,26 @@ def _main() -> int:
 
             with (
                 patch("app.tick._get_active_users", side_effect=only_test_user),
+                patch("app.tick.get_cf_circuit_open_until", return_value=None),
                 patch("app.tick.cache_needs_sync", return_value=False),
                 patch("app.tick.fetch_upcoming_contests", return_value=[]),
             ):
-                # 1. Pending user at 10:00 IST (still polled, stays PENDING)
-                with patch("app.poller.fetch_recent_submissions", return_value=[]):
+                # 1. Before reminder_start - 30m (10:00 IST for 18:00 start): NOT polled
+                with patch(
+                    "app.poller.fetch_recent_submissions",
+                    side_effect=AssertionError("Must not poll before reminder start - 30m"),
+                ):
                     s = run_tick(db, now_ist=datetime(2026, 12, 10, 10, 0, tzinfo=IST))
                 log1 = _get_log(db, day1)
-                assert s["users_polled"] == 1 and s["reminders_due"] == 0
-                assert log1 is not None and log1.status == "PENDING"
+                assert s["users_polled"] == 0 and s["reminders_due"] == 0
+                assert log1 is None
 
                 # 2. Enters REMINDING at 18:00, skips 18:30, reminds again at 19:00
                 with patch("app.poller.fetch_recent_submissions", return_value=[]):
                     s = run_tick(db, now_ist=datetime(2026, 12, 10, 18, 0, tzinfo=IST))
-                db.refresh(log1)
-                assert s["reminders_due"] == 1 and log1.status == "REMINDING" and log1.reminders_sent == 1
+                log1 = _get_log(db, day1)
+                assert s["users_polled"] == 1 and s["reminders_due"] == 1
+                assert log1 is not None and log1.status == "REMINDING" and log1.reminders_sent == 1
 
                 with patch("app.poller.fetch_recent_submissions", return_value=[]):
                     s = run_tick(db, now_ist=datetime(2026, 12, 10, 18, 30, tzinfo=IST))
@@ -147,6 +152,7 @@ def _main() -> int:
                 log1.status = "PENDING"
                 log1.problems_solved_count = 0
                 user.current_streak = 3
+                user.last_checked_at = None
                 db.execute(delete(DailyLog).where(DailyLog.telegram_chat_id == TEST_CHAT_ID, DailyLog.log_date == day2))
                 db.commit()
 
@@ -166,7 +172,8 @@ def _main() -> int:
                 assert s["newly_missed"] == 0 and s["completed_today"] == 0
                 assert log1.status == "COMPLETED" and log1.problems_solved_count == 1
                 assert user.current_streak == 4
-                assert log2 is not None and log2.status == "PENDING" and log2.problems_solved_count == 0
+                # Day 2 is not polled yet at 00:05 IST (before reminder_start - 30m).
+                assert log2 is None
 
                 # 10. Custom reminder_start_minute=1200 (20:00): NOT reminded at 19:00, IS reminded at 20:00
                 day3 = date(2026, 12, 12)
@@ -182,11 +189,11 @@ def _main() -> int:
                 ):
                     s = run_tick(db, now_ist=datetime(2026, 12, 12, 19, 0, tzinfo=IST))
                     log3 = _get_log(db, day3)
-                    assert s["reminders_due"] == 0 and log3 is not None and log3.status == "PENDING"
+                    assert s["users_polled"] == 0 and s["reminders_due"] == 0 and log3 is None
 
                     s = run_tick(db, now_ist=datetime(2026, 12, 12, 20, 0, tzinfo=IST))
-                    db.refresh(log3)
-                    assert s["reminders_due"] == 1 and log3.status == "REMINDING" and log3.reminders_sent == 1
+                    log3 = _get_log(db, day3)
+                    assert s["reminders_due"] == 1 and log3 is not None and log3.status == "REMINDING" and log3.reminders_sent == 1
 
                 # 11. Custom 30-minute interval: reminded 18:00, skipped 18:15, reminded 18:30
                 day4 = date(2026, 12, 13)
