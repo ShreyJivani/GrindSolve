@@ -341,8 +341,8 @@ def _main() -> int:
 
             assert s_soft["reminders_due"] == 1 and len(sent_reminders) == 1
             assert (
-                "I can't reach Codeforces right now, so I can't confirm today's solve. "
-                "If you've already solved, you're fine, I'll verify as soon as I can."
+                "I couldn't check Codeforces right now, so I can't confirm today's solve. "
+                "If you've already solved, please ignore this — I'll verify as soon as I can."
             ) in sent_reminders[0][1], sent_reminders[0][1]
 
             # chk:now button reply when CFBlocked

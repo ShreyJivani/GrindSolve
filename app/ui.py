@@ -311,8 +311,8 @@ def streak_message(
 
 
 CF_UNREACHABLE_NOTE = (
-    "I can't reach Codeforces right now, so I can't confirm today's solve. "
-    "If you've already solved, you're fine, I'll verify as soon as I can."
+    "I couldn't check Codeforces right now, so I can't confirm today's solve. "
+    "If you've already solved, please ignore this — I'll verify as soon as I can."
 )
 
 

@@ -70,10 +70,11 @@ def _check_quiet_hours_rollover_retry() -> None:
     try:
         assert main_mod._is_tick_quiet_hours(datetime(2026, 12, 20, 1, 30, tzinfo=IST)) is False
         assert main_mod._is_tick_quiet_hours(datetime(2026, 12, 20, 5, 59, tzinfo=IST)) is False
-        assert main_mod._is_tick_quiet_hours(datetime(2026, 12, 20, 6, 30, tzinfo=IST)) is True
+        assert main_mod._is_tick_quiet_hours(datetime(2026, 12, 20, 6, 30, tzinfo=IST)) is False
+        assert main_mod._is_tick_quiet_hours(datetime(2026, 12, 20, 8, 59, tzinfo=IST)) is False
     finally:
         main_mod._rollover_pending_flag = False
-    print("  Rollover retry window (00:16-06:00 IST) OK")
+    print("  Rollover retry window (00:16-08:59 IST) OK")
 
 
 def _check_jitter_and_direct_429_breaker() -> None:

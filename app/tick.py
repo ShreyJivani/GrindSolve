@@ -542,7 +542,7 @@ def run_tick(
                 )
                 if notify_res == "error":
                     errors += 1
-            elif old_log.status not in ("COMPLETED", "MISSED"):
+            elif res in ("progress", "no_new_solves") and old_log.status not in ("COMPLETED", "MISSED"):
                 with db.begin_nested():
                     old_log.status = "MISSED"
                     user.current_streak = 0
@@ -643,7 +643,12 @@ def run_tick(
             _cf_unreach_memo = is_cf_unreachable_30m(db, current_ist)
         return _cf_unreach_memo
 
-    def _send_due_reminders(user: User, today_log: DailyLog) -> None:
+    def _send_due_reminders(
+        user: User,
+        today_log: DailyLog,
+        *,
+        cf_check_failed: bool = False,
+    ) -> None:
         nonlocal final_calls_due, reminders_due, errors
         if should_skip_reminders(today_log):
             return
@@ -653,6 +658,7 @@ def run_tick(
         final_minute = int(user.final_call_minute)
         interval_minutes = int(user.reminder_interval_minutes)
         reminder_interval = timedelta(minutes=interval_minutes)
+        use_unreachable_text = cf_check_failed or _cf_unreachable_for_reminders()
 
         if user.final_call_enabled and now_minutes >= final_minute:
             if today_log.status != "FINAL_CALL":
@@ -663,7 +669,7 @@ def run_tick(
                         goal,
                         user.current_streak,
                         current_ist,
-                        cf_unreachable=_cf_unreachable_for_reminders(),
+                        cf_unreachable=use_unreachable_text,
                     )
                     send_res = _send_to_user(
                         db,
@@ -698,7 +704,7 @@ def run_tick(
                     goal,
                     user.current_streak,
                     current_ist,
-                    cf_unreachable=_cf_unreachable_for_reminders(),
+                    cf_unreachable=use_unreachable_text,
                 )
                 send_res = _send_to_user(
                     db,
@@ -720,34 +726,41 @@ def run_tick(
             if today_log.status != "PENDING":
                 today_log.status = "PENDING"
 
-    if cf_circuit_open:
-        # Circuit breaker open: skip ALL Codeforces polling, still remind incomplete users.
-        for user in today_candidates:
-            today_log = today_logs_by_user.get(user.telegram_chat_id)
-            if today_log is not None and not should_skip_reminders(today_log):
-                try:
-                    _send_due_reminders(user, today_log)
-                except Exception:
-                    errors += 1
-                    logger.exception(
-                        "Unhandled reminder error during circuit-breaker skip for chat_id=%s",
-                        user.telegram_chat_id,
-                    )
+    def _send_reminder_without_poll(
+        user: User,
+        existing_log: DailyLog | None,
+        *,
+        cf_check_failed: bool,
+    ) -> None:
+        log = existing_log
+        if log is None:
+            if not user.reminders_enabled or now_minutes < int(user.reminder_start_minute):
+                return
+            log = DailyLog(
+                telegram_chat_id=user.telegram_chat_id,
+                log_date=today,
+                status="PENDING",
+                problems_solved_count=0,
+                reminders_sent=0,
+            )
+            db.add(log)
+            today_logs_by_user[user.telegram_chat_id] = log
+        try:
+            _send_due_reminders(user, log, cf_check_failed=cf_check_failed)
+        except Exception:
+            nonlocal errors
+            errors += 1
+            logger.exception("Unhandled reminder error for chat_id=%s", user.telegram_chat_id)
 
     for user in today_candidates:
-        if cf_stopped:
-            break
-        if _budget_exhausted():
-            stopped_early = True
-            logger.warning(
-                "Tick time budget (%.0fs) nearly reached; stopping early after %d user(s).",
-                TICK_TIME_BUDGET_SECONDS,
-                len(polled_chat_ids),
-            )
-            break
-
         chat_id = user.telegram_chat_id
         existing_log = today_logs_by_user.get(chat_id)
+        if cf_stopped or _budget_exhausted():
+            if not cf_stopped:
+                stopped_early = True
+            _send_reminder_without_poll(user, existing_log, cf_check_failed=True)
+            continue
+
         if not _should_poll_today(
             user,
             existing_log,
@@ -757,24 +770,20 @@ def run_tick(
         ):
             # Not due for a CF check yet (before start-30m or within 10m/5m per-user gap).
             if existing_log is not None:
-                try:
-                    _send_due_reminders(user, existing_log)
-                except Exception:
-                    errors += 1
-                    logger.exception("Unhandled reminder error for chat_id=%s", chat_id)
+                _send_reminder_without_poll(user, existing_log, cf_check_failed=False)
             continue
 
-        try:
-            today_log = existing_log
-            if today_log is None:
-                today_log = DailyLog(
-                    telegram_chat_id=chat_id,
-                    log_date=today,
-                    status="PENDING",
-                    problems_solved_count=0,
-                    reminders_sent=0,
-                )
+        today_log = existing_log
+        if today_log is None:
+            today_log = DailyLog(
+                telegram_chat_id=chat_id,
+                log_date=today,
+                status="PENDING",
+                problems_solved_count=0,
+                reminders_sent=0,
+            )
 
+        try:
             cf_attempts += 1
             res = poll_user(
                 db,
@@ -806,6 +815,7 @@ def run_tick(
                 skipped_cf_errors += 1
                 if res == "error":
                     errors += 1
+                _send_reminder_without_poll(user, existing_log, cf_check_failed=True)
             elif res in ("no_new_solves", "progress"):
                 if today_log is not None:
                     _send_due_reminders(user, today_log)
@@ -816,7 +826,7 @@ def run_tick(
                 exc,
                 len(polled_chat_ids),
             )
-            break
+            _send_reminder_without_poll(user, existing_log, cf_check_failed=True)
         except Exception:
             errors += 1
             logger.exception("Unhandled error during daily tick for chat_id=%s", chat_id)
